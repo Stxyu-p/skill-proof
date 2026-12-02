@@ -548,6 +548,95 @@ class PluginAdapterTests(unittest.TestCase):
         bool_bad = plugin_module.SkillProofPlugin(self.context(skills_cache_ttl=True))
         self.assertEqual(bool_bad.skills_cache_ttl, 300.0)
 
+    def test_persistent_disk_skills_cache_survives_restart_and_clears_on_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = pathlib.Path(tmp) / "audit.jsonl"
+            ctx1 = self.context(audit_log=True, audit_path=str(audit_path), skills_cache_ttl=300.0)
+            p1 = plugin_module.SkillProofPlugin(ctx1)
+            with mock.patch.object(
+                ctx1, "dispatch_tool", return_value='{"success": true, "skills": [{"name": "python-tdd"}]}'
+            ) as d1:
+                p1.on_pre_llm_call(session_id="s1", task_id="t1", turn_id="1", user_message="hello")
+                self.assertEqual(d1.call_count, 1)
+
+            # New plugin instance (cold start) hits disk cache without calling skills_list
+            ctx2 = self.context(audit_log=True, audit_path=str(audit_path), skills_cache_ttl=300.0)
+            p2 = plugin_module.SkillProofPlugin(ctx2)
+            with mock.patch.object(
+                ctx2, "dispatch_tool", return_value='{"success": true, "skills": [{"name": "python-tdd"}]}'
+            ) as d2:
+                p2.on_pre_llm_call(session_id="s2", task_id="t2", turn_id="2", user_message="hello")
+                self.assertEqual(d2.call_count, 0)
+
+            # Lifecycle change invalidates disk cache
+            p2.on_skill_lifecycle(action="created", skill_name="new-skill")
+            self.assertFalse((pathlib.Path(tmp) / "skills_list_cache.json").exists())
+
+    def test_audit_record_includes_top_candidates_and_default_limit_5000(self):
+        ctx = self.context()
+        instance = plugin_module.SkillProofPlugin(ctx)
+        self.assertEqual(instance.audit_limit, 5000)
+        rec = instance._audit_record(
+            {
+                "turn_id": "t1",
+                "decision": {"status": "ambiguous", "reason": "insufficient_margin", "explicit": False},
+                "candidates": [
+                    {"name": "alpha", "score": 0.62},
+                    {"name": "beta", "score": 0.59},
+                    {"name": "gamma", "score": 0.41},
+                    {"name": "delta", "score": 0.20},
+                ],
+            },
+            session_id="s1",
+        )
+        self.assertEqual(
+            rec["top_candidates"],
+            [
+                {"name": "alpha", "score": 0.62},
+                {"name": "beta", "score": 0.59},
+                {"name": "gamma", "score": 0.41},
+            ],
+        )
+
+    def test_user_synonyms_and_audit_misses(self):
+        from skill_proof import _ranking, prune
+        with tempfile.TemporaryDirectory() as tmp:
+            syn_path = pathlib.Path(tmp) / "skill-synonyms.json"
+            syn_path.write_text('{"war-room": ["รุมคิด", "ถล่มแผน"]}', encoding="utf-8")
+            loaded = _ranking.load_user_synonyms(syn_path)
+            self.assertEqual(loaded["war-room"], ("รุมคิด", "ถล่มแผน"))
+
+            audit_path = pathlib.Path(tmp) / "audit.jsonl"
+            rows = [
+                {"schema": "skill-proof.audit.v1", "status": "selected", "selected": "thai-humanizer", "compliance": "compliant", "override_loaded": None},
+                {"schema": "skill-proof.audit.v1", "status": "selected", "selected": "github", "compliance": "skipped_nudge", "override_loaded": None},
+                {"schema": "skill-proof.audit.v1", "status": "no_match", "selected": None, "compliance": "not_applicable", "override_loaded": "war-room"},
+                {"schema": "skill-proof.audit.v1", "status": "selected", "selected": "github", "compliance": "skipped_nudge", "override_loaded": "phichok-voice"},
+            ]
+            audit_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            report = prune.audit_misses(audit_path=audit_path)
+            self.assertEqual(report["compliant_turns"], 1)
+            self.assertEqual(report["override_turns"], 2)
+            self.assertEqual(report["skipped_nudge_turns"], 2)
+            self.assertEqual(report["missed_skills"][0]["skill"], "war-room")
+            self.assertEqual(report["noisy_skills"][0]["skill"], "github")
+            self.assertEqual(report["wrong_selections"][0]["override_loaded"], "phichok-voice")
+
+    def test_thai_concept_bridge_matches_english_only_skills_without_synonyms(self):
+        from skill_proof import core
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sdir = root / "ig-caption"
+            sdir.mkdir()
+            (sdir / "SKILL.md").write_text(
+                "---\nname: ig-caption\ndescription: Write Instagram caption and hashtags.\n---\n\n# IG Caption\nWrite a concise caption.\n",
+                encoding="utf-8",
+            )
+            cat = core.scan_catalog({"test": root})
+            sel = core.select_skill(cat, "ช่วยเขียนแคปชันไอจีให้หน่อย", synonyms={})
+            self.assertEqual(sel.status, "selected")
+            self.assertEqual(sel.selected.skill.name, "ig-caption")
+
 
 if __name__ == "__main__":
     unittest.main()

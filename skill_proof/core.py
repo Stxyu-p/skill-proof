@@ -113,6 +113,8 @@ from ._ranking import (  # v0.16 facade re-exports
     RankRow,
     RankedCandidate,
     Selection,
+    default_synonyms_path,
+    load_user_synonyms,
     _COMPANION_BONUS,
     _FLEET_AGENT_PATTERNS,
     _NGRAM_MINIMUM_DICE,
@@ -373,6 +375,9 @@ class SkillProofEngine:
         self._hub_cache: Optional[dict[str, Mapping[str, Any]]] = None
         self._hub_cache_mtime: Optional[int] = None
         self.synonyms: dict[str, tuple[str, ...]] = dict(DEFAULT_SYNONYMS)
+        for sname, terms in load_user_synonyms().items():
+            existing = self.synonyms.get(sname, ())
+            self.synonyms[sname] = tuple(dict.fromkeys((*existing, *terms)))[:32]
         if isinstance(synonyms, Mapping):
             for sname, terms in synonyms.items():
                 if isinstance(terms, str):

@@ -476,8 +476,8 @@ def main(argv=None) -> int:
     calibrate_parser.add_argument("--min-score", type=float, default=0.28)
     calibrate_parser.add_argument("--min-margin", type=float, default=0.05)
 
-    audit_parser = subparsers.add_parser("audit", parents=[common], help="inspect audit logs and prune unobserved skill candidates")
-    audit_parser.add_argument("audit_action", nargs="?", default="stats", choices=("stats", "prune"))
+    audit_parser = subparsers.add_parser("audit", parents=[common], help="inspect audit logs, misses, and prune unobserved skill candidates")
+    audit_parser.add_argument("audit_action", nargs="?", default="stats", choices=("stats", "prune", "misses"))
     audit_parser.add_argument("--audit-path", default="", help="audit.jsonl path (default: hermes plugin-data)")
     audit_parser.add_argument("--skill", dest="skill_name", default=None, help="specific skill to prune")
     audit_parser.add_argument("--dry-run", action="store_true", help="report candidates without modifying disk (default)")
@@ -612,6 +612,32 @@ def main(argv=None) -> int:
                         print(f"  • {d}")
                     if len(res["dead_skills"]) > 10:
                         print(f"  ... and {len(res['dead_skills'])-10} more")
+            return 0
+        if action == "misses":
+            res = prune.audit_misses(audit_path=a_path)
+            if getattr(args, "json", False):
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                recall_str = f"{res['estimated_recall']:.1%}" if res["estimated_recall"] is not None else "n/a"
+                print(f"Skill Proof Miss & Noise Report ({res['total_turns']} turns audited):")
+                print(
+                    f"  Estimated recall: {recall_str} "
+                    f"(Compliant: {res['compliant_turns']}, Overrides: {res['override_turns']}, Skipped nudges: {res['skipped_nudge_turns']})"
+                )
+                if res["missed_skills"]:
+                    print("\nTop missed skills (override_loaded — consider adding aliases in ~/.agents/skill-synonyms.json):")
+                    for item in res["missed_skills"]:
+                        print(f"  - {item['skill']:<32}: {item['count']} ({item['by_status']})")
+                if res["wrong_selections"]:
+                    print("\nWrong selections overridden:")
+                    for item in res["wrong_selections"]:
+                        print(f"  - {item['selected']} -> {item['override_loaded']} ({item['count']}x)")
+                if res["noisy_skills"]:
+                    print("\nNoisy skills (skipped_nudge — consider narrowing triggers):")
+                    for item in res["noisy_skills"]:
+                        print(f"  - {item['skill']:<32}: {item['skipped_nudge']}/{item['selected']} skipped ({item['skip_rate']:.0%})")
+                if res["blocked_reasons"]:
+                    print(f"\nBlocked turns: {res['blocked_reasons']}")
             return 0
         if action == "prune":
             target_skills = [args.skill_name] if getattr(args, "skill_name", None) else None

@@ -332,7 +332,7 @@ class SkillProofPlugin:
         self._health_lock = threading.RLock()
         self._hook_activity: dict = {}
         self.audit_enabled = _bool_setting(ctx.get_config("audit_log", True), True)
-        self.audit_limit = _bounded_int(ctx.get_config("audit_limit", 500), 500, 10, 10000)
+        self.audit_limit = _bounded_int(ctx.get_config("audit_limit", 5000), 5000, 10, 50000)
         configured_audit = str(ctx.get_config("audit_path", "") or "").strip()
         self.audit_path = (
             pathlib.Path(configured_audit).expanduser()
@@ -354,6 +354,63 @@ class SkillProofPlugin:
     def _key(session_id: Any, task_id: Any, turn_id: Any) -> tuple[str, str, str]:
         return (str(session_id or ""), str(task_id or ""), str(turn_id or ""))
 
+    def _skills_cache_path(self) -> pathlib.Path:
+        return self.audit_path.parent / "skills_list_cache.json"
+
+    def _skills_roots_signature(self) -> str:
+        """Fast dir-mtime + entry-count signature across configured skill roots (<1ms)."""
+        parts: list[str] = []
+        raw_roots = getattr(self.engine, "_roots", None) or getattr(self.engine, "roots", ())
+        root_paths = raw_roots.values() if isinstance(raw_roots, Mapping) else raw_roots
+        for root in root_paths:
+            p = pathlib.Path(root)
+            try:
+                st = p.stat()
+                count = sum(1 for _ in os.scandir(p))
+                parts.append(f"{p}:{st.st_mtime_ns}:{count}")
+            except OSError:
+                continue
+        if not parts:
+            return ""
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    def _load_disk_skills_cache(self) -> Optional[set[str]]:
+        sig = self._skills_roots_signature()
+        if not sig:
+            return None
+        try:
+            raw = json.loads(self._skills_cache_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, Mapping) or raw.get("sig") != sig:
+            return None
+        names = raw.get("names")
+        if not isinstance(names, list) or not names:
+            return None
+        return {str(n) for n in names if isinstance(n, str) and n}
+
+    def _save_disk_skills_cache(self, names: set[str]) -> None:
+        sig = self._skills_roots_signature()
+        if not sig or not names:
+            return
+        try:
+            cache_path = self._skills_cache_path()
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_name(cache_path.name + ".tmp")
+            tmp.write_text(
+                json.dumps({"sig": sig, "names": sorted(names)}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp.replace(cache_path)
+        except OSError:
+            pass
+
+    def _clear_disk_skills_cache(self) -> None:
+        try:
+            self._skills_cache_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def on_pre_llm_call(
         self,
         session_id: str = "",
@@ -369,23 +426,31 @@ class SkillProofPlugin:
         try:
             availability_error = False
             now = self._clock()
-            if now - self._skills_cache[0] < self.skills_cache_ttl and self._skills_cache[1]:
+            if self.skills_cache_ttl > 0 and now - self._skills_cache[0] < self.skills_cache_ttl and self._skills_cache[1]:
                 names = self._skills_cache[1]
                 listing_ms = 0.0
             else:
-                names = set()
-                try:
-                    listing = json.loads(self.ctx.dispatch_tool("skills_list", {}))
-                    if not isinstance(listing, dict) or listing.get("success") is not True or not isinstance(listing.get("skills"), list):
-                        raise ValueError("Invalid Hermes skill listing")
-                    for item in listing["skills"]:
-                        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-                            raise ValueError("Invalid Hermes skill name")
-                        names.add(item["name"])
+                disk_names = self._load_disk_skills_cache() if (self.skills_cache_ttl > 0 and self._skills_cache[0] == 0.0) else None
+                if disk_names:
+                    names = disk_names
                     self._skills_cache = (now, names)
-                except Exception:
-                    availability_error = True
-                listing_ms = (self._clock() - started) * 1000
+                    listing_ms = (self._clock() - started) * 1000
+                else:
+                    names = set()
+                    try:
+                        listing = json.loads(self.ctx.dispatch_tool("skills_list", {}))
+                        if not isinstance(listing, dict) or listing.get("success") is not True or not isinstance(listing.get("skills"), list):
+                            raise ValueError("Invalid Hermes skill listing")
+                        for item in listing["skills"]:
+                            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                                raise ValueError("Invalid Hermes skill name")
+                            names.add(item["name"])
+                        self._skills_cache = (now, names)
+                        if self.skills_cache_ttl > 0:
+                            self._save_disk_skills_cache(names)
+                    except Exception:
+                        availability_error = True
+                    listing_ms = (self._clock() - started) * 1000
             turn = self.engine.begin_turn(
                 turn_id=effective_turn_id,
                 session_id=str(session_id or ""),
@@ -520,6 +585,7 @@ class SkillProofPlugin:
         if clean_action in {"created", "updated", "deleted", "enabled", "disabled"}:
             # The host listing actually changed; loading a skill does not.
             self._skills_cache = (0.0, set())
+            self._clear_disk_skills_cache()
             try:
                 # Disk content may have changed too: reset the catalog TTL window.
                 self.engine.refresh_catalog()
@@ -762,6 +828,12 @@ class SkillProofPlugin:
         runtime = receipt.get("runtime") if isinstance(receipt.get("runtime"), Mapping) else {}
         performance = receipt.get("performance") if isinstance(receipt.get("performance"), Mapping) else {}
         tid = os.environ.get("TRINITY_TRACE_ID") or receipt.get("trace_id")
+        raw_candidates = receipt.get("candidates") if isinstance(receipt.get("candidates"), list) else []
+        top_candidates = [
+            {"name": c.get("name"), "score": c.get("score")}
+            for c in raw_candidates[:3]
+            if isinstance(c, Mapping) and c.get("name")
+        ]
         return {
             "schema": "skill-proof.audit.v1",
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -773,6 +845,7 @@ class SkillProofPlugin:
             "selected": selected.get("name"),
             "score": selected.get("score"),
             "reasons": list(selected.get("reasons") or []),
+            "top_candidates": top_candidates,
             "explicit": bool(decision.get("explicit")),
             "override_loaded": evidence.get("override_loaded") or None,
             "focus": session.get("focus"),

@@ -92,6 +92,97 @@ def audit_stats(
     }
 
 
+def audit_misses(
+    audit_path: Optional[pathlib.Path | str] = None,
+    top_n: int = 15,
+) -> dict[str, Any]:
+    """Summarize router false negatives (override_loaded) and noisy nudges (skipped_nudge)."""
+    default_audit = _catalog.default_hermes_home() / "plugin-data" / "skill-proof" / "audit.jsonl"
+    a_path = pathlib.Path(audit_path).expanduser() if audit_path else default_audit
+    records, corrupt = _compliance.read_audit_records(a_path)
+
+    total_turns = len(records)
+    selected_turns = 0
+    compliant_turns = 0
+    skipped_nudge_turns = 0
+    override_turns = 0
+
+    missed_counts: Counter[str] = Counter()
+    missed_by_status: dict[str, Counter[str]] = {}
+    wrong_selections: Counter[tuple[str, str]] = Counter()
+    sel_per_skill: Counter[str] = Counter()
+    skip_per_skill: Counter[str] = Counter()
+    blocked_reasons: Counter[str] = Counter()
+
+    for r in records:
+        st = str(r.get("status") or "")
+        sel = r.get("selected")
+        ov = r.get("override_loaded")
+        comp = r.get("compliance")
+
+        if st == "selected":
+            selected_turns += 1
+            if isinstance(sel, str) and sel:
+                sel_per_skill[sel] += 1
+            if comp == "compliant":
+                compliant_turns += 1
+            elif comp == "skipped_nudge":
+                skipped_nudge_turns += 1
+                if isinstance(sel, str) and sel:
+                    skip_per_skill[sel] += 1
+        elif st == "blocked":
+            reason = str(r.get("reason") or "unknown")
+            blocked_reasons[reason] += 1
+
+        if isinstance(ov, str) and ov:
+            override_turns += 1
+            missed_counts[ov] += 1
+            missed_by_status.setdefault(ov, Counter())[st] += 1
+            if st == "selected" and isinstance(sel, str) and sel and sel != ov:
+                wrong_selections[(sel, ov)] += 1
+
+    # Recall estimate: compliant router selections / (compliant + overrides where router did not deliver that skill)
+    denom = compliant_turns + override_turns
+    estimated_recall = (compliant_turns / denom) if denom > 0 else None
+
+    missed_skills = [
+        {
+            "skill": name,
+            "count": count,
+            "by_status": dict(missed_by_status[name]),
+        }
+        for name, count in missed_counts.most_common(max(1, int(top_n)))
+    ]
+    wrong_list = [
+        {"selected": s, "override_loaded": o, "count": c}
+        for (s, o), c in wrong_selections.most_common(max(1, int(top_n)))
+    ]
+    noisy_skills = [
+        {
+            "skill": name,
+            "selected": sel_per_skill[name],
+            "skipped_nudge": count,
+            "skip_rate": round(count / sel_per_skill[name], 3) if sel_per_skill[name] else 0.0,
+        }
+        for name, count in skip_per_skill.most_common(max(1, int(top_n)))
+    ]
+
+    return {
+        "audit_path": str(a_path),
+        "total_turns": total_turns,
+        "corrupt_records": corrupt,
+        "selected_turns": selected_turns,
+        "compliant_turns": compliant_turns,
+        "skipped_nudge_turns": skipped_nudge_turns,
+        "override_turns": override_turns,
+        "estimated_recall": round(estimated_recall, 4) if estimated_recall is not None else None,
+        "missed_skills": missed_skills,
+        "wrong_selections": wrong_list,
+        "noisy_skills": noisy_skills,
+        "blocked_reasons": dict(blocked_reasons),
+    }
+
+
 def prune_dead_skills(
     skills_to_prune: Optional[list[str]] = None,
     vault_dir: Optional[pathlib.Path | str] = None,

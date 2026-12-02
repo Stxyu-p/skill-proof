@@ -62,6 +62,121 @@ DEFAULT_SYNONYMS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Query-side bilingual concept bridge (domain-level, skill-name-agnostic).
+# Expands common Thai intent substrings into standard English tokens so
+# English-only SKILL.md descriptions match Thai queries without maintaining
+# a per-skill synonym file.
+THAI_CONCEPT_BRIDGE: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("แคปชัน", ("caption", "instagram")),
+    ("แฮชแท็ก", ("hashtag", "caption")),
+    ("ไอจี", ("instagram", "ig")),
+    ("สไลด์", ("slide", "presentation", "deck")),
+    ("พรีเซนต์", ("presentation", "deck")),
+    ("อินโฟกราฟิก", ("infographic", "visual")),
+    ("ปลั๊กอิน", ("plugin", "extension")),
+    ("ตั้งค่า", ("configure", "config")),
+    ("ธีม", ("theme",)),
+    ("รุมคิด", ("multi", "angle", "critique", "panel")),
+    ("ถล่มแผน", ("adversarial", "critique", "stress")),
+    ("หลายมุม", ("multi", "angle", "critique")),
+    ("วิจารณ์", ("critique", "review")),
+    ("ระดมสมอง", ("brainstorm", "design")),
+    ("วางแผน", ("plan", "planning")),
+    ("รีวิวโค้ด", ("code", "review")),
+    ("แก้บั๊ก", ("debug", "debugging", "bug")),
+    ("หาสาเหตุ", ("root", "cause", "debug")),
+    ("เขียนเทสต์", ("test", "tdd")),
+    ("ทดสอบ", ("test", "testing")),
+    ("บีบอัด", ("compress", "compression")),
+    ("ความจำ", ("memory",)),
+    ("เมมโมรี", ("memory",)),
+    ("เบราว์เซอร์", ("browser",)),
+    ("เปิดเว็บ", ("browser", "web")),
+    ("ดึงข้อมูลเว็บ", ("scrape", "browser")),
+    ("หน้าเว็บ", ("frontend", "web", "ui")),
+    ("ออกแบบเว็บ", ("frontend", "ui", "ux", "design")),
+    ("ภาษาคน", ("humanize", "natural")),
+    ("ลบกลิ่น", ("humanize", "slop")),
+    ("ตอบแชท", ("chat", "tone", "voice")),
+    ("น้ำเสียง", ("tone", "voice")),
+    ("อ่านอารมณ์", ("emotional", "tone", "voice")),
+    ("สร้างรูป", ("image", "generate")),
+    ("วิดีโอ", ("video",)),
+    ("ยูทูบ", ("youtube", "transcript")),
+    ("สรุปคลิป", ("youtube", "transcript", "summary")),
+    ("ตาราง", ("spreadsheet", "xlsx", "csv")),
+    ("เอกสาร", ("document", "docx", "pdf")),
+    ("ปฏิทิน", ("calendar", "schedule")),
+    ("อีเมล", ("email", "gmail")),
+    ("มือถือ", ("android", "adb")),
+    ("แอนดรอยด์", ("android", "adb")),
+    ("รันบนคอลแลป", ("colab", "gpu")),
+    ("การ์ดจอ", ("gpu", "colab")),
+)
+
+
+def _expand_query_concepts(query: str, query_tokens: set[str]) -> bool:
+    """Expand Thai concept substrings into English tokens in-place.
+
+    When a spaceless Thai token contains a bridged concept, the raw unsegmented
+    Thai token is replaced by the bridged English tokens so it does not dilute
+    IDF coverage weights against English skill descriptions (while Thai
+    character n-grams remain intact on the original query for Thai skills).
+    """
+    if not query or not has_sea_spaceless(query):
+        return False
+    folded = unicodedata.normalize("NFKC", query).casefold()
+    matched_phrases: list[str] = []
+    added_tokens: set[str] = set()
+    for phrase, eng_terms in THAI_CONCEPT_BRIDGE:
+        if phrase in folded:
+            matched_phrases.append(phrase)
+            added_tokens.update(eng_terms)
+    if not added_tokens:
+        return False
+    # Drop raw unsegmented Thai tokens that carried the bridged concepts so
+    # they don't inflate query_weight denominator for English descriptions.
+    to_remove = {
+        tok
+        for tok in query_tokens
+        if has_sea_spaceless(tok) and any(p in tok for p in matched_phrases)
+    }
+    query_tokens.difference_update(to_remove)
+    query_tokens.update(added_tokens)
+    return True
+
+
+def default_synonyms_path() -> pathlib.Path:
+    """Default user-editable synonym map path (~/.agents/skill-synonyms.json)."""
+    configured = (os.environ.get("SKILL_PROOF_SYNONYMS_FILE") or "").strip()
+    if configured:
+        return pathlib.Path(configured).expanduser()
+    return pathlib.Path.home() / ".agents" / "skill-synonyms.json"
+
+
+def load_user_synonyms(path: Optional[pathlib.Path | str] = None) -> dict[str, tuple[str, ...]]:
+    """Load optional user synonym overrides from JSON without failing open turns."""
+    target = pathlib.Path(path).expanduser() if path is not None else default_synonyms_path()
+    try:
+        if not target.is_file():
+            return {}
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, tuple[str, ...]] = {}
+    for sname, terms in raw.items():
+        if isinstance(terms, str):
+            terms = (terms,)
+        if not isinstance(terms, (list, tuple)):
+            continue
+        cleaned = tuple(dict.fromkeys(str(t).strip() for t in terms if str(t).strip()))[:32]
+        if cleaned:
+            out[normalize_identifier(sname)] = cleaned
+    return out
+
+
 def overlap_report(
     catalog: Catalog,
     *,
@@ -558,6 +673,7 @@ def _rank(
     preferred_normalized = normalize_identifier(preferred) if preferred else ""
     bonus = max(0.0, float(preferred_bonus))
     query_tokens = set(_tokens(query))
+    _expand_query_concepts(query, query_tokens)
     _add_morph_bases(query_tokens)
     query_ngrams = _char_ngrams(query)
     normalized_query = normalize_identifier(query)
