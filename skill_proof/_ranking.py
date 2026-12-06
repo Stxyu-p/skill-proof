@@ -402,6 +402,7 @@ class RankedCandidate:
     score: float
     reasons: tuple[str, ...]
     companions: tuple[str, ...] = ()
+    recommended_reference: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -708,12 +709,16 @@ def _rank(
             alias_terms = skill.aliases
             alias_tokens = cached_alias_tokens
         else:
-            extra = tuple(synonyms.get(skill.normalized_name, ()))
-            if not extra:
+            extra_parts: list[str] = list(synonyms.get(skill.normalized_name, ()))
+            for sub_alias in skill.aliases:
+                sub_norm = normalize_identifier(sub_alias)
+                if sub_norm and sub_norm in synonyms:
+                    extra_parts.extend(synonyms[sub_norm])
+            if not extra_parts:
                 alias_terms = skill.aliases
                 alias_tokens = cached_alias_tokens
             else:
-                alias_terms = tuple(dict.fromkeys(tuple(skill.aliases) + extra))
+                alias_terms = tuple(dict.fromkeys(tuple(skill.aliases) + tuple(extra_parts)))
                 alias_tokens = frozenset(_tokens(" ".join(alias_terms)))
         if (has_negation or persistent_vetoes) and _skill_is_negated(skill.name, query, alias_terms, normalized_query):
             continue
@@ -778,9 +783,53 @@ def _rank(
             reasons.append("dialogue_focus")
 
         if score > 0:
-            ranked.append(RankedCandidate(skill, round(min(1.0, score), 6), tuple(reasons)))
+            rec_ref = _match_sub_skill_ref(skill, query, normalized_query)
+            if rec_ref is not None:
+                reasons.append("sub_skill_ref")
+            ranked.append(
+                RankedCandidate(
+                    skill,
+                    round(min(1.0, score), 6),
+                    tuple(reasons),
+                    recommended_reference=rec_ref,
+                )
+            )
     ranked.sort(key=lambda item: (-item.score, item.skill.skill_id, item.skill.relative_path))
     return ranked
+
+
+def _match_sub_skill_ref(skill: SkillRecord, query: str, normalized_query: str) -> Optional[str]:
+    """Return the best matching hub sub-skill reference path for a query, if any."""
+    if not skill.sub_skills:
+        return None
+    # Pass 1: exact sub-skill slug match in query (longest slug wins, e.g. unslop-ui over unslop)
+    for sub_slug, rel_ref in sorted(skill.sub_skills, key=lambda kv: -len(kv[0])):
+        norm_sub = normalize_identifier(sub_slug)
+        if norm_sub and _identifier_in_query(norm_sub, normalized_query):
+            return rel_ref
+    # Pass 2: token overlap against distinctive sub-skill slug tokens (excluding hub prefix tokens)
+    q_tokens = set(_tokens(query))
+    if not q_tokens:
+        return None
+    hub_tokens = set(_tokens(skill.name.replace("-", " ").replace("_", " ")))
+    best_ref: Optional[str] = None
+    best_score = 0.0
+    for sub_slug, rel_ref in skill.sub_skills:
+        sub_tokens = [t for t in _tokens(sub_slug.replace("-", " ").replace("_", " ")) if t not in hub_tokens and len(t) >= 3]
+        if not sub_tokens:
+            continue
+        hits = sum(1 for t in sub_tokens if t in q_tokens)
+        if hits == 0:
+            continue
+        # Require either all distinctive tokens matched (for 1-token sub-slug like 'codex' or 'caption')
+        # or >= 2 distinctive tokens matched for multi-word sub-slugs.
+        if hits == len(sub_tokens) or hits >= 2:
+            ratio = hits / len(sub_tokens)
+            score = hits + ratio
+            if score > best_score:
+                best_score = score
+                best_ref = rel_ref
+    return best_ref
 
 
 def _resolve_companions(skill: SkillRecord, catalog: Catalog) -> tuple[str, ...]:
@@ -866,13 +915,30 @@ def select_skill(
         return Selection("blocked", "multiple_explicit_skills", None, (), True, True, suggested_agent=suggest_fleet_agent(query, None, agent_manifest))
     if requested:
         matches = catalog.by_name(requested[0])
-        if not matches:
+        if matches:
+            if len(matches) > 1:
+                return Selection("blocked", "ambiguous_explicit_skill", None, (), True, True, suggested_agent=suggest_fleet_agent(query, None, agent_manifest))
+            companions = _resolve_companions(matches[0], catalog)
+            rec_ref = _match_sub_skill_ref(matches[0], query, normalize_identifier(query))
+            candidate = RankedCandidate(
+                matches[0], 1.0, ("explicit_name",), companions=companions, recommended_reference=rec_ref
+            )
+            return Selection("selected", "explicit_skill", candidate, (candidate,), True, True, suggested_agent=suggest_fleet_agent(query, matches[0], agent_manifest))
+        alias_matches = catalog.by_alias(requested[0])
+        if not alias_matches:
             return Selection("blocked", "unknown_explicit_skill", None, (), True, True, suggested_agent=suggest_fleet_agent(query, None, agent_manifest))
-        if len(matches) > 1:
+        if len(alias_matches) > 1:
             return Selection("blocked", "ambiguous_explicit_skill", None, (), True, True, suggested_agent=suggest_fleet_agent(query, None, agent_manifest))
-        companions = _resolve_companions(matches[0], catalog)
-        candidate = RankedCandidate(matches[0], 1.0, ("explicit_name",), companions=companions)
-        return Selection("selected", "explicit_skill", candidate, (candidate,), True, True, suggested_agent=suggest_fleet_agent(query, matches[0], agent_manifest))
+        hub_skill, ref_path = alias_matches[0]
+        companions = _resolve_companions(hub_skill, catalog)
+        candidate = RankedCandidate(
+            hub_skill,
+            1.0,
+            ("explicit_alias", f"alias:{requested[0]}"),
+            companions=companions,
+            recommended_reference=ref_path,
+        )
+        return Selection("selected", "explicit_skill_alias", candidate, (candidate,), True, True, suggested_agent=suggest_fleet_agent(query, hub_skill, agent_manifest))
     if unique_explicit and not requested:
         # Every explicit name was vetoed: lexical ranking (which also skips
         # vetoed skills) decides; an explicit-only veto must not select.
@@ -953,7 +1019,16 @@ def select_skill(
                     if name in vec_map:
                         reasons.append("vector")
                     companions = _resolve_companions(sk, catalog)
-                    new_ranked.append(RankedCandidate(sk, round(score * 30.0, 4), tuple(reasons), companions=companions))
+                    rec_ref = _match_sub_skill_ref(sk, query, normalized_query)
+                    new_ranked.append(
+                        RankedCandidate(
+                            sk,
+                            round(score * 30.0, 4),
+                            tuple(reasons),
+                            companions=companions,
+                            recommended_reference=rec_ref,
+                        )
+                    )
                 ranked = new_ranked
 
     if negative_text:

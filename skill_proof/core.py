@@ -969,7 +969,15 @@ class SkillProofEngine:
                 if len(self._filtered_view_cache) >= self._FILTERED_VIEW_LIMIT:
                     self._filtered_view_cache.clear()
                 self._filtered_view_cache[view_key] = (catalog, host_unindexed)
-        known_names = tuple(skill.name for skill in catalog.skills)
+        primary_names = [skill.name for skill in catalog.skills]
+        primary_norms = {skill.normalized_name for skill in catalog.skills}
+        alias_names = [
+            alias
+            for skill in catalog.skills
+            for alias in skill.aliases
+            if "-" in alias and len(alias) >= 4 and normalize_identifier(alias) not in primary_norms
+        ]
+        known_names = tuple(dict.fromkeys((*primary_names, *alias_names)))
         explicit_names = extract_explicit_skill_names(query_text, known_names=known_names)
         if self.vector_index is not None and not explicit_names:
             try:

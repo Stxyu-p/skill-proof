@@ -116,7 +116,7 @@ def _scan_payload(roots):
 
 
 def _candidate_dict(item):
-    return {
+    payload = {
         "name": item.skill.name,
         "score": item.score,
         "reasons": list(item.reasons),
@@ -124,6 +124,9 @@ def _candidate_dict(item):
         "relative_path": item.skill.relative_path,
         "companions": list(item.companions),
     }
+    if getattr(item, "recommended_reference", None):
+        payload["recommended_reference"] = item.recommended_reference
+    return payload
 
 
 def _resolve_selection(roots, query, min_score, min_margin, limit):
@@ -187,6 +190,7 @@ def _eval_payload(roots, query, min_score=0.28, min_margin=0.05, limit=5, profil
             "status": selection.status,
             "reason": selection.reason,
             "selected_skill": selected.skill.name if selected else None,
+            "recommended_reference": selected.recommended_reference if selected else None,
             "score": selected.score if selected else None,
             "companions": list(selected.companions) if selected else [],
             "suggested_agent": selection.suggested_agent,
@@ -527,7 +531,7 @@ def main(argv=None) -> int:
         "evolve_action",
         nargs="?",
         default="queue",
-        choices=("queue", "patch", "ledger", "rollback"),
+        choices=("queue", "patch", "ledger", "rollback", "eval", "digest"),
         help="evolution action (default: queue)",
     )
     evolve_parser.add_argument("--skill", dest="skill_name", default=None, help="canonical skill slug in vault")
@@ -551,6 +555,8 @@ def main(argv=None) -> int:
     evolve_parser.add_argument("--dry-run", action="store_true", help="preview without writing to disk")
     evolve_parser.add_argument("--force", action="store_true", help="override 24h churn guard")
     evolve_parser.add_argument("--hermes-desc-limit", action="store_true", help="enforce <=60-char description limit")
+    evolve_parser.add_argument("--eval-suite", default=None, help="golden queries JSON/JSONL path for evolve eval/patch/digest")
+    evolve_parser.add_argument("--allow-regression", action="store_true", help="do not auto-rollback if --eval-suite detects a regression")
 
     mine_parser = subparsers.add_parser("mine", parents=[common], help="mine repeatable commands from telemetry into candidate skills (alias for crystallize)")
     _add_crystallize_args(mine_parser)
@@ -692,6 +698,46 @@ def main(argv=None) -> int:
                 print(f"{prefix}Rolled back {res['skill']} (entry {res['rolled_back_id']}) -> {res['target_file']}")
             return 0
 
+        if action == "eval":
+            from . import eval_suite as _eval_mod
+
+            suite_path = getattr(args, "eval_suite", None) or _eval_mod.default_suite_path(state_dir=s_dir)
+            try:
+                res = _eval_mod.run_eval_suite(suite_path, vault_dir=v_dir)
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else f"error: {exc}", file=sys.stderr if not as_json else sys.stdout)
+                return 2
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"Skill Proof Golden Eval: {res['passed']}/{res['total']} passed "
+                    f"(acc={res['accuracy']:.1%}, recall={res['recall']:.1%}, "
+                    f"abstain={res['abstain_accuracy']:.1%}, deep-ref={res['reference_accuracy']:.1%}, {res['elapsed_ms']}ms)"
+                )
+                for f in res["failures"]:
+                    print(
+                        f"  ✗ [{f['id']}] '{f['query']}' -> got skill={f['actual_skill']} ref={f['actual_reference']} "
+                        f"(expected skill={f['expected_skill']} ref={f['expected_reference']})"
+                    )
+            return 0 if res["failed"] == 0 else 1
+
+        if action == "digest":
+            res = _evolve_mod.evolve_digest(
+                audit_path=getattr(args, "audit_path", None),
+                vault_dir=v_dir,
+                state_dir=s_dir,
+                eval_suite_path=getattr(args, "eval_suite", None),
+                include_memcore=bool(getattr(args, "include_memcore", False)) or True,
+                memcore_db=getattr(args, "memcore_db", None),
+                top_tickets=int(getattr(args, "limit", 8) or 8),
+            )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(res["markdown"], end="")
+            return 0
+
         if action == "patch":
             skill_name = getattr(args, "skill_name", None)
             if not skill_name:
@@ -716,6 +762,8 @@ def main(argv=None) -> int:
                     vault_dir=v_dir,
                     state_dir=s_dir,
                     enforce_hermes_desc_limit=bool(getattr(args, "hermes_desc_limit", False)),
+                    eval_suite_path=getattr(args, "eval_suite", None),
+                    block_on_regression=not bool(getattr(args, "allow_regression", False)),
                     dry_run=bool(getattr(args, "dry_run", False)),
                     force=bool(getattr(args, "force", False)),
                 )
@@ -945,6 +993,46 @@ def main(argv=None) -> int:
                 status_str = "LOCKED (Read-Only)" if action == "lock" else "UNLOCKED (Writable)"
                 print(f"Skill Proof Vault: '{safe}' is now {status_str}")
             return 0 if ok else 1
+        if action == "eval":
+            from . import eval_suite as _eval_mod
+
+            suite_path = getattr(args, "eval_suite", None) or _eval_mod.default_suite_path(state_dir=s_dir)
+            try:
+                res = _eval_mod.run_eval_suite(suite_path, vault_dir=v_dir)
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else f"error: {exc}", file=sys.stderr if not as_json else sys.stdout)
+                return 2
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"Skill Proof Golden Eval: {res['passed']}/{res['total']} passed "
+                    f"(acc={res['accuracy']:.1%}, recall={res['recall']:.1%}, "
+                    f"abstain={res['abstain_accuracy']:.1%}, deep-ref={res['reference_accuracy']:.1%}, {res['elapsed_ms']}ms)"
+                )
+                for f in res["failures"]:
+                    print(
+                        f"  ✗ [{f['id']}] '{f['query']}' -> got skill={f['actual_skill']} ref={f['actual_reference']} "
+                        f"(expected skill={f['expected_skill']} ref={f['expected_reference']})"
+                    )
+            return 0 if res["failed"] == 0 else 1
+
+        if action == "digest":
+            res = _evolve_mod.evolve_digest(
+                audit_path=getattr(args, "audit_path", None),
+                vault_dir=v_dir,
+                state_dir=s_dir,
+                eval_suite_path=getattr(args, "eval_suite", None),
+                include_memcore=bool(getattr(args, "include_memcore", False)) or True,
+                memcore_db=getattr(args, "memcore_db", None),
+                top_tickets=int(getattr(args, "limit", 8) or 8),
+            )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(res["markdown"], end="")
+            return 0
+
         if action == "patch":
             pop = getattr(args, "patch_op", "rebase")
             skill_name = getattr(args, "skill_name", None)

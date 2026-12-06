@@ -105,6 +105,7 @@ class SkillRecord:
     invariants: SkillInvariants = SkillInvariants()
     aliases: tuple[str, ...] = ()
     related_skills: tuple[str, ...] = ()
+    sub_skills: tuple[tuple[str, str], ...] = ()
     proof_contract: Optional[ProofContract] = None
 
 
@@ -125,6 +126,33 @@ class Catalog:
     def by_name(self, name: str) -> tuple[SkillRecord, ...]:
         wanted = normalize_identifier(name)
         return tuple(skill for skill in self.skills if skill.normalized_name == wanted)
+
+    def by_alias(self, name: str) -> tuple[tuple[SkillRecord, Optional[str]], ...]:
+        """Resolve a consolidated/sub-skill alias to its owning hub skill and optional ref path."""
+        wanted = normalize_identifier(name)
+        if not wanted:
+            return ()
+        matches: list[tuple[SkillRecord, Optional[str]]] = []
+        seen_ids: set[str] = set()
+        for skill in self.skills:
+            if skill.skill_id in seen_ids:
+                continue
+            ref_hit: Optional[str] = None
+            matched = False
+            for sub_slug, rel_ref in skill.sub_skills:
+                if normalize_identifier(sub_slug) == wanted:
+                    matched = True
+                    ref_hit = rel_ref
+                    break
+            if not matched:
+                for alias in skill.aliases:
+                    if normalize_identifier(alias) == wanted:
+                        matched = True
+                        break
+            if matched:
+                seen_ids.add(skill.skill_id)
+                matches.append((skill, ref_hit))
+        return tuple(matches)
 
 
 class _FrontmatterError(ValueError):
@@ -218,6 +246,7 @@ def _parse_skill(
     fields: dict[str, str] = {}
     tags: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
+    consolidated_from: tuple[str, ...] = ()
     related_skills: tuple[str, ...] = ()
     invariants_data: dict[str, tuple[str, ...]] = {}
     proof_contract_raw: Any = None
@@ -248,12 +277,14 @@ def _parse_skill(
                 fields[stripped_key] = ' '.join(' '.join(parts).split())
             else:
                 fields[stripped_key] = _parse_scalar(value, stripped_key)
-        elif stripped_key in {"tags", "aliases", "related_skills", "related"}:
+        elif stripped_key in {"tags", "aliases", "consolidated_from", "related_skills", "related"}:
             parsed_list, skip_until = _parse_list_value(lines, index, closing, value)
             if stripped_key == "tags":
                 tags = parsed_list
             elif stripped_key == "aliases":
                 aliases = parsed_list
+            elif stripped_key == "consolidated_from":
+                consolidated_from = parsed_list
             else:
                 related_skills = parsed_list
         elif is_top_level and stripped_key in {"forbidden_capabilities", "forbidden_capability"}:
@@ -326,10 +357,31 @@ def _parse_skill(
     parsed_contract = parse_contract(proof_contract_raw, skill=name) if proof_contract_raw else None
     if parsed_contract is not None and parsed_contract.is_empty:
         parsed_contract = None
+    norm_self = normalize_identifier(name)
+    sub_skills_map: dict[str, str] = {}
+    refs_dir = source_path.parent / "references"
+    try:
+        if refs_dir.is_dir():
+            for child in sorted(refs_dir.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_dir() and (child / "SKILL.md").is_file():
+                    sub_slug = child.name.strip()
+                    if sub_slug and normalize_identifier(sub_slug) != norm_self:
+                        sub_skills_map[sub_slug] = f"references/{sub_slug}/SKILL.md"
+    except OSError:
+        pass
+
+    merged_aliases: list[str] = []
+    seen_alias: set[str] = {norm_self}
+    for candidate_alias in (*aliases, *consolidated_from, *sub_skills_map.keys()):
+        norm_a = normalize_identifier(candidate_alias)
+        if norm_a and norm_a not in seen_alias:
+            seen_alias.add(norm_a)
+            merged_aliases.append(candidate_alias)
+
     return SkillRecord(
         skill_id=skill_id,
         name=name,
-        normalized_name=normalize_identifier(name),
+        normalized_name=norm_self,
         description=description,
         tags=tags,
         root_id=root_id,
@@ -339,8 +391,9 @@ def _parse_skill(
         root_path=root_path,
         source_path=source_path,
         invariants=inv_obj,
-        aliases=aliases,
+        aliases=tuple(merged_aliases),
         related_skills=related_skills,
+        sub_skills=tuple(sub_skills_map.items()),
         proof_contract=parsed_contract,
     )
 

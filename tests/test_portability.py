@@ -190,6 +190,8 @@ class McpServerTests(unittest.TestCase):
                 "skill_apply_patch",
                 "skill_ledger",
                 "skill_rollback",
+                "skill_eval_suite",
+                "skill_evolve_digest",
             ],
         )
         call = responses[2]["result"]

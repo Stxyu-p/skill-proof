@@ -19,8 +19,9 @@ import os
 import pathlib
 import sqlite3
 import sys
+import tempfile
 import time
-from . import _catalog, core, doctor, evolve, vault
+from . import _catalog, core, doctor, eval_suite, evolve, vault
 
 SERVER_INFO = {"name": "skill-proof", "version": core.__version__}
 FALLBACK_PROTOCOL = "2024-11-05"
@@ -195,6 +196,8 @@ TOOLS = [
                 "actor": {"type": "string", "description": "Actor name recorded in ledger (default: host-agent)"},
                 "dry_run": {"type": "boolean", "description": "Validate and preview diff without writing (default: false)"},
                 "force": {"type": "boolean", "description": "Override 24h churn guard (default: false)"},
+                "eval_suite_path": {"type": "string", "description": "Optional golden queries JSON path; auto-rolls back if patch causes routing regression"},
+                "block_on_regression": {"type": "boolean", "description": "Auto-rollback on golden eval regression (default: true)"},
                 "vault_dir": {"type": "string", "description": "Optional override Canonical Vault directory"},
                 "state_dir": {"type": "string", "description": "Optional override ledger/snapshot directory"},
             },
@@ -226,6 +229,35 @@ TOOLS = [
                 "dry_run": {"type": "boolean", "description": "Preview rollback without writing (default: false)"},
                 "vault_dir": {"type": "string", "description": "Optional override Canonical Vault directory"},
                 "state_dir": {"type": "string", "description": "Optional override ledger/snapshot directory"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "skill_eval_suite",
+        "description": "Run the offline Golden Routing Regression Suite (CI/CD for Skills) and report recall, abstain precision, deep-ref accuracy, and failures.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "suite_path": {"type": "string", "description": "Optional golden queries JSON/JSONL path (default: ~/.skill-proof/golden_queries.json)"},
+                "vault_dir": {"type": "string", "description": "Optional override Canonical Vault directory"},
+                "roots": _ROOTS_SCHEMA,
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "skill_evolve_digest",
+        "description": "Generate a weekly-ready offline evolution digest combining telemetry stats, Golden Eval score, top evolution tickets, and MemCore lessons.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "audit_path": {"type": "string"},
+                "vault_dir": {"type": "string"},
+                "state_dir": {"type": "string"},
+                "eval_suite_path": {"type": "string"},
+                "include_memcore": {"type": "boolean"},
+                "top_tickets": {"type": "integer"},
             },
             "additionalProperties": False,
         },
@@ -304,9 +336,34 @@ def _tool_scan(parameters):
     }
 
 
-def _append_mcp_audit(turn_id: str, selection: core.Selection, skill_count: int) -> None:
+def _roots_are_temporary(roots: dict[str, pathlib.Path] | None) -> bool:
+    if not roots:
+        return False
+    tmp_root = os.path.normcase(str(pathlib.Path(tempfile.gettempdir()).resolve()))
+    for path in roots.values():
+        try:
+            resolved = os.path.normcase(str(pathlib.Path(path).expanduser().resolve()))
+            if os.path.commonpath((resolved, tmp_root)) != tmp_root:
+                return False
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def _append_mcp_audit(
+    turn_id: str,
+    selection: core.Selection,
+    skill_count: int,
+    roots: dict[str, pathlib.Path] | None = None,
+) -> None:
     if os.environ.get("SKILL_PROOF_TELEMETRY", "1").strip() == "0":
         return
+    explicit_audit = bool(os.environ.get("SKILL_PROOF_AUDIT_PATH", "").strip())
+    if not explicit_audit:
+        if "pytest" in sys.modules or "unittest" in sys.modules:
+            return
+        if _roots_are_temporary(roots):
+            return
     try:
         audit_path = doctor.resolve_audit_path()
         audit_path.parent.mkdir(parents=True, exist_ok=True)
@@ -346,7 +403,7 @@ def _tool_select(parameters):
     catalog = engine.latest_catalog()
     if catalog is None:  # pragma: no cover - begin_turn always scans
         catalog = core.Catalog((), (), "")
-    _append_mcp_audit(turn_id, selection, len(catalog.skills))
+    _append_mcp_audit(turn_id, selection, len(catalog.skills), roots=roots)
     selected = selection.selected
     selected_payload = None
     if selected is not None:
@@ -358,6 +415,8 @@ def _tool_select(parameters):
             "relative_path": selected.skill.relative_path,
             "has_proof_contract": selected.skill.proof_contract is not None,
         }
+        if selected.recommended_reference:
+            selected_payload["recommended_reference"] = selected.recommended_reference
         if parameters.get("include_content"):
             selected_payload["source_path"] = str(selected.skill.source_path)
             try:
@@ -485,6 +544,8 @@ def _tool_apply_patch(parameters):
         state_dir=parameters.get("state_dir"),
         dry_run=bool(parameters.get("dry_run", False)),
         force=bool(parameters.get("force", False)),
+        eval_suite_path=parameters.get("eval_suite_path"),
+        block_on_regression=bool(parameters.get("block_on_regression", True)),
     )
 
 
@@ -508,6 +569,23 @@ def _tool_rollback(parameters):
     )
 
 
+def _tool_eval_suite(parameters):
+    suite_path = parameters.get("suite_path") or eval_suite.default_suite_path()
+    roots = _roots(parameters) if parameters.get("roots") else None
+    return eval_suite.run_eval_suite(suite_path, roots=roots, vault_dir=parameters.get("vault_dir"))
+
+
+def _tool_evolve_digest(parameters):
+    return evolve.evolve_digest(
+        audit_path=parameters.get("audit_path"),
+        vault_dir=parameters.get("vault_dir"),
+        state_dir=parameters.get("state_dir"),
+        eval_suite_path=parameters.get("eval_suite_path"),
+        include_memcore=bool(parameters.get("include_memcore", True)),
+        top_tickets=int(parameters.get("top_tickets", 8)),
+    )
+
+
 _TOOLS = {
     "skill_roots": _tool_roots,
     "skill_scan": _tool_scan,
@@ -521,6 +599,8 @@ _TOOLS = {
     "skill_apply_patch": _tool_apply_patch,
     "skill_ledger": _tool_ledger,
     "skill_rollback": _tool_rollback,
+    "skill_eval_suite": _tool_eval_suite,
+    "skill_evolve_digest": _tool_evolve_digest,
 }
 
 

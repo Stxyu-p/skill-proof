@@ -8,6 +8,7 @@ opt-in runner).  Zero LLM or external network dependencies.
 
 from __future__ import annotations
 
+from collections import Counter
 import datetime
 import difflib
 import hashlib
@@ -20,7 +21,7 @@ import tempfile
 import uuid
 from typing import Any, Optional
 
-from . import _catalog, crystallize as _cryst, prune as _prune, vault as _vault
+from . import _catalog, _compliance, crystallize as _cryst, eval_suite as _eval, prune as _prune, vault as _vault
 
 LEDGER_SCHEMA = "skill-proof.ledger.v1"
 DEFAULT_MAX_LINES = 500
@@ -307,6 +308,8 @@ def apply_patch(
     max_lines: int = DEFAULT_MAX_LINES,
     max_patches_per_24h: int = DEFAULT_MAX_PATCHES_PER_24H,
     enforce_hermes_desc_limit: bool = False,
+    eval_suite_path: Optional[pathlib.Path | str] = None,
+    block_on_regression: bool = True,
     dry_run: bool = False,
     force: bool = False,
 ) -> dict[str, Any]:
@@ -423,7 +426,36 @@ def apply_patch(
         snap_path = s_dir / f"{entry_id}.bak"
         snap_path.write_text(before_text, encoding="utf-8", newline="\n")
 
+    eval_before = None
+    eval_path = pathlib.Path(eval_suite_path).expanduser() if eval_suite_path else None
+    if eval_path is not None and eval_path.is_file():
+        eval_before = _eval.run_eval_suite(eval_path, vault_dir=v_root)
+
     _atomic_write_in_place(target_file, after_text)
+
+    eval_diff = None
+    if eval_before is not None and eval_path is not None:
+        eval_after = _eval.run_eval_suite(eval_path, vault_dir=v_root)
+        eval_diff = _eval.compare_eval(eval_before, eval_after)
+        if block_on_regression and eval_diff["regressed"]:
+            if existed:
+                _atomic_write_in_place(target_file, before_text)
+            elif target_file.is_file():
+                target_file.unlink()
+            return {
+                "ok": False,
+                "changed": False,
+                "dry_run": False,
+                "rolled_back_on_regression": True,
+                "skill": slug,
+                "rel_path": rel_path.replace("\\", "/"),
+                "target_file": str(target_file),
+                "eval_diff": eval_diff,
+                "violations": [
+                    f"routing regression on {len(eval_diff['regressions'])} golden case(s): "
+                    + ", ".join(r["id"] for r in eval_diff["regressions"][:5])
+                ],
+            }
 
     ledger_entry = {
         "schema": LEDGER_SCHEMA,
@@ -445,6 +477,7 @@ def apply_patch(
         "evidence": [str(x).strip() for x in (evidence or []) if str(x).strip()],
         "verification_cmd": verification_cmd,
         "proof_hash": proof.proof_hash,
+        **({"eval_diff": {k: eval_diff[k] for k in ("before_accuracy", "after_accuracy", "accuracy_delta", "regressed")}} if eval_diff else {}),
     }
     ledger_path = _append_ledger(ledger_entry, state_dir=state_dir)
 
@@ -463,6 +496,7 @@ def apply_patch(
         "snapshot_file": str(snap_path) if snap_path else None,
         "ledger_path": str(ledger_path),
         "diff": stats,
+        **({"eval_diff": eval_diff} if eval_diff else {}),
         "violations": [],
     }
 
@@ -688,6 +722,53 @@ def _read_memcore_lessons(memcore_db: pathlib.Path, limit: int = 10) -> list[dic
             conn.close()
 
 
+def _scan_tool_failure_outcomes(
+    audit_path: Optional[pathlib.Path | str] = None,
+    min_fail_turns: int = 2,
+) -> list[dict[str, Any]]:
+    """Surface skills whose loaded executions repeatedly ended in failed tool runs."""
+    default_audit = _catalog.default_hermes_home() / "plugin-data" / "skill-proof" / "audit.jsonl"
+    a_path = pathlib.Path(audit_path).expanduser() if audit_path else default_audit
+    records, _ = _compliance.read_audit_records(a_path)
+    fail_turns: Counter[str] = Counter()
+    failed_tools: dict[str, Counter[str]] = {}
+    for row in records:
+        selected = row.get("selected")
+        if not isinstance(selected, str) or not selected:
+            continue
+        tools_blob = row.get("tools") if isinstance(row.get("tools"), dict) else {}
+        outcomes = tools_blob.get("tool_outcomes") if isinstance(tools_blob.get("tool_outcomes"), list) else []
+        bad = [
+            str(o.get("tool") or "unknown")
+            for o in outcomes
+            if isinstance(o, dict) and str(o.get("status") or "").lower() in ("failed", "error")
+        ]
+        if bad or row.get("outcome_failed") is True or row.get("compliance") == "non_compliant":
+            fail_turns[selected] += 1
+            bucket = failed_tools.setdefault(selected, Counter())
+            for t in bad:
+                bucket[t] += 1
+    tickets: list[dict[str, Any]] = []
+    for skill_name, cnt in fail_turns.most_common():
+        if cnt < min_fail_turns:
+            continue
+        top_tools = ", ".join(f"{t}({n}x)" for t, n in failed_tools.get(skill_name, Counter()).most_common(3))
+        detail = f" (failing tools: {top_tools})" if top_tools else ""
+        tickets.append(
+            {
+                "kind": "skill_execution_failure",
+                "priority": "high",
+                "skill": skill_name,
+                "reason": f"Loaded skill had {cnt} turn(s) with failed tool execution or non-compliance{detail}",
+                "evidence": [f"audit:{a_path}"],
+                "suggested_action": (
+                    "Inspect failing command/pitfall steps in this skill and harden procedures via skill_apply_patch."
+                ),
+            }
+        )
+    return tickets
+
+
 def evolve_queue(
     *,
     audit_path: Optional[pathlib.Path | str] = None,
@@ -711,6 +792,9 @@ def evolve_queue(
 
     # 1. Vault hygiene violations
     tickets.extend(_scan_vault_hygiene(v_dir, max_lines=max_lines))
+
+    # 1b. Outcome-driven tool execution failures after skill load
+    tickets.extend(_scan_tool_failure_outcomes(audit_path=audit_path))
 
     # 2. Audit misses & noisy nudges
     misses = _prune.audit_misses(audit_path=audit_path, top_n=15)
@@ -789,4 +873,84 @@ def evolve_queue(
         "audit_turns": misses.get("total_turns", 0),
         "ticket_count": len(tickets),
         "tickets": tickets,
+    }
+
+
+def evolve_digest(
+    *,
+    audit_path: Optional[pathlib.Path | str] = None,
+    vault_dir: Optional[pathlib.Path | str] = None,
+    state_dir: Optional[pathlib.Path | str] = None,
+    eval_suite_path: Optional[pathlib.Path | str] = None,
+    include_memcore: bool = True,
+    memcore_db: Optional[pathlib.Path | str] = None,
+    top_tickets: int = 8,
+) -> dict[str, Any]:
+    """Build a compact weekly-ready evolution digest (JSON + Markdown)."""
+    v_dir = (pathlib.Path(vault_dir).expanduser() if vault_dir else _vault.get_vault_root()).resolve()
+    stats = _prune.audit_stats(audit_path=audit_path, vault_dir=v_dir)
+    misses = _prune.audit_misses(audit_path=audit_path, top_n=10)
+    queue = evolve_queue(
+        audit_path=audit_path,
+        vault_dir=v_dir,
+        include_memcore=include_memcore,
+        memcore_db=memcore_db,
+        limit=top_tickets,
+    )
+    ledger_recent = read_ledger(state_dir=state_dir, limit=10)
+
+    suite_file = (
+        pathlib.Path(eval_suite_path).expanduser()
+        if eval_suite_path
+        else _eval.default_suite_path(state_dir=state_dir)
+    )
+    eval_summary = None
+    if suite_file.is_file():
+        full_eval = _eval.run_eval_suite(suite_file, vault_dir=v_dir)
+        eval_summary = {
+            "suite": str(suite_file),
+            "passed": full_eval["passed"],
+            "total": full_eval["total"],
+            "accuracy": full_eval["accuracy"],
+            "recall": full_eval["recall"],
+            "abstain_accuracy": full_eval["abstain_accuracy"],
+            "reference_accuracy": full_eval["reference_accuracy"],
+            "elapsed_ms": full_eval["elapsed_ms"],
+            "failures": full_eval["failures"][:5],
+        }
+
+    recall_val = misses.get("estimated_recall")
+    recall_str = f"{recall_val:.1%}" if isinstance(recall_val, (int, float)) else "n/a"
+    md_lines = [
+        f"# Skill Proof Evolution Digest ({_utc_now()})",
+        "",
+        f"- **Vault:** `{v_dir}` ({stats['vault_skills_count']} skills)",
+        f"- **Telemetry:** {stats['total_turns']} turns | selection {stats['selection_rate']:.1%} | estimated recall {recall_str}",
+        f"- **Recent Ledger Entries:** {len(ledger_recent)}",
+    ]
+    if eval_summary is not None:
+        md_lines.append(
+            f"- **Golden Eval Suite:** {eval_summary['passed']}/{eval_summary['total']} "
+            f"(acc {eval_summary['accuracy']:.1%}, recall {eval_summary['recall']:.1%}, "
+            f"abstain {eval_summary['abstain_accuracy']:.1%}, deep-ref {eval_summary['reference_accuracy']:.1%}, "
+            f"{eval_summary['elapsed_ms']}ms)"
+        )
+    md_lines.extend(["", f"## Top Evolution Tickets ({queue['ticket_count']})"])
+    if not queue["tickets"]:
+        md_lines.append("- None — vault and routing signals are clean.")
+    else:
+        for t in queue["tickets"]:
+            sk = t.get("skill") or "<unassigned>"
+            md_lines.append(f"- **[{t['priority'].upper()}] `{t['kind']}` · `{sk}`** — {t['reason']}")
+
+    return {
+        "ts": _utc_now(),
+        "vault_dir": str(v_dir),
+        "audit_turns": stats["total_turns"],
+        "selection_rate": stats["selection_rate"],
+        "estimated_recall": recall_val,
+        "golden_eval": eval_summary,
+        "recent_ledger_count": len(ledger_recent),
+        "queue": queue,
+        "markdown": "\n".join(md_lines) + "\n",
     }
