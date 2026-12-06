@@ -850,12 +850,13 @@ class SkillProofEngine:
             if not selection.candidates:
                 return (
                     "Skill Proof: the named skill is ambiguous in the current catalog. "
-                    "Ask which skill to load; do not claim one was selected."
+                    "Load it only if the user named it; do not claim one was selected."
                 )
             names = ", ".join(item.skill.name for item in selection.candidates[:3])
             return (
-                f"Skill Proof: multiple skills matched ({names}). Ask which skill to load; "
-                "do not claim one was selected."
+                f"Skill Proof: multiple skills matched ({names}) and none is a clear pick. "
+                "Do not interrupt the user to ask; load one only if the user named it, "
+                "otherwise continue without a skill. Never claim one was selected."
             )
         if selection.status == "blocked" and selection.explicit:
             if selection.reason == "listed_but_unindexed":

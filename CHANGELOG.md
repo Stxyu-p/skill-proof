@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Ambiguous matches no longer tell the model to interrupt the user.** The ambiguous hint used to
+  read "Ask which skill to load", an imperative that fired on 3.8% of turns (26/692) — including
+  turns where the router only looked confident because the query carried pasted context. It is now
+  advisory: load one only if the user named it, otherwise continue without a skill.
 - **`audit stats` no longer treats router silence as disuse.** `dead_skills` now cross-checks the
   host usage ledger (`<hermes home>/skills/.usage.json`, override with `$SKILL_PROOF_USAGE_FILE`)
   and reports `usage_evidence`, `usage_records`, `router_silent_count`, and `saved_by_usage`. On a

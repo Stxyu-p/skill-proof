@@ -765,6 +765,20 @@ class EngineTests(unittest.TestCase):
         receipt = engine.receipt(turn_id="t2")
         self.assertTrue(receipt["performance"].get("catalog_ttl_reuse", False))
 
+    def test_ambiguous_context_never_orders_the_model_to_interrupt(self):
+        from types import SimpleNamespace
+
+        from skill_proof._ranking import Selection
+
+        engine = SkillProofEngine({"profile": self.root})
+        cand = SimpleNamespace(skill=SimpleNamespace(name="alpha"))
+        named = engine._selection_context(Selection("ambiguous", "insufficient_margin", None, (cand,), False, False))
+        bare = engine._selection_context(Selection("ambiguous", "insufficient_margin", None, (), False, False))
+        self.assertIn("alpha", named)
+        for text in (named, bare):
+            self.assertNotIn("Ask which skill", text)
+            self.assertIn("claim one was selected", text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
