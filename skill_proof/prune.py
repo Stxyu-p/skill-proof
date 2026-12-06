@@ -6,6 +6,7 @@ that it is permanently unused; destructive archival is explicit and fail-closed.
 from __future__ import annotations
 
 from collections import Counter
+import json
 import os
 import pathlib
 import shutil
@@ -14,9 +15,44 @@ from typing import Any, Optional
 from . import _catalog, _compliance, vault
 
 
+def _default_usage_file() -> pathlib.Path:
+    override = os.environ.get("SKILL_PROOF_USAGE_FILE", "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    return _catalog.default_hermes_home() / "skills" / ".usage.json"
+
+
+def read_host_usage(path: Optional[pathlib.Path | str] = None) -> dict[str, dict[str, Any]]:
+    """Per-skill host usage ledger (Hermes ``skills/.usage.json``).
+
+    Router selection is not usage: a skill loaded by hand every session never
+    shows up as ``selected``, so treating "never selected" as "dead" archives
+    live skills. A missing or unreadable ledger returns ``{}`` so callers can
+    tell "no evidence" apart from "zero use".
+    """
+    usage_path = pathlib.Path(path).expanduser() if path else _default_usage_file()
+    try:
+        data = json.loads(usage_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    ledger: dict[str, dict[str, Any]] = {}
+    for name, record in data.items():
+        if not isinstance(name, str) or not name or not isinstance(record, dict):
+            continue
+        count = record.get("use_count")
+        ledger[name] = {
+            "use_count": count if isinstance(count, int) and not isinstance(count, bool) else 0,
+            "last_used_at": record.get("last_used_at") or record.get("last_viewed_at") or "",
+        }
+    return ledger
+
+
 def audit_stats(
     audit_path: Optional[pathlib.Path | str] = None,
     vault_dir: Optional[pathlib.Path | str] = None,
+    usage_path: Optional[pathlib.Path | str] = None,
 ) -> dict[str, Any]:
     default_audit = _catalog.default_hermes_home() / "plugin-data" / "skill-proof" / "audit.jsonl"
     a_path = pathlib.Path(audit_path).expanduser() if audit_path else default_audit
@@ -62,9 +98,21 @@ def audit_stats(
     # Vault skills
     vault_skills = [s["name"] for s in vault.list_vault_skills(v_dir)]
     active_in_vault = set(vault_skills)
-    
+
+    ledger = read_host_usage(usage_path) if prune_block_reason is None else {}
+    ledger_folded = {name.casefold(): name for name in ledger}
+
+    def host_use_count(skill_name: str) -> int:
+        record = ledger.get(skill_name) or ledger.get(ledger_folded.get(skill_name.casefold(), ""), {})
+        return int(record.get("use_count") or 0)
+
+    router_silent: list[str] = []
+    saved_by_usage: list[str] = []
     if prune_block_reason is None:
-        dead_skills = [s for s in vault_skills if s not in skill_counts]
+        router_silent = [s for s in vault_skills if s not in skill_counts]
+        saved_by_usage = [s for s in router_silent if host_use_count(s) > 0]
+        saved = set(saved_by_usage)
+        dead_skills = [s for s in router_silent if s not in saved]
         used_skills_count = len(active_in_vault - set(dead_skills))
         dead_skills_count = len(dead_skills)
     else:
@@ -75,6 +123,12 @@ def audit_stats(
     return {
         "audit_path": str(a_path),
         "vault_dir": str(v_dir),
+        "usage_file": str(pathlib.Path(usage_path).expanduser()) if usage_path else str(_default_usage_file()),
+        "usage_evidence": "host_usage_ledger" if ledger else "unavailable",
+        "usage_records": len(ledger),
+        "saved_by_usage_count": len(saved_by_usage),
+        "saved_by_usage": sorted(saved_by_usage),
+        "router_silent_count": len(router_silent),
         "total_turns": total_turns,
         "first_record_ts": records[0].get("ts") if records else None,
         "last_record_ts": records[-1].get("ts") if records else None,
@@ -189,6 +243,7 @@ def prune_dead_skills(
     archive_dir: Optional[pathlib.Path | str] = None,
     dry_run: bool = True,
     audit_path: Optional[pathlib.Path | str] = None,
+    usage_path: Optional[pathlib.Path | str] = None,
 ) -> dict[str, Any]:
     v_dir = (pathlib.Path(vault_dir).expanduser() if vault_dir else vault.get_vault_root()).resolve()
     a_dir = (pathlib.Path(archive_dir).expanduser() if archive_dir else v_dir.parent / "archive").resolve()
@@ -207,7 +262,7 @@ def prune_dead_skills(
             pass
 
     if skills_to_prune is None:
-        stats = audit_stats(audit_path=audit_path, vault_dir=v_dir)
+        stats = audit_stats(audit_path=audit_path, vault_dir=v_dir, usage_path=usage_path)
         if not stats["prune_safe"]:
             return {
                 "vault_dir": str(v_dir),
@@ -219,6 +274,20 @@ def prune_dead_skills(
                 "dry_run": True,
                 "refused": True,
                 "reason": stats["prune_block_reason"],
+            }
+        # Router silence alone is not evidence of disuse; without the host usage
+        # ledger the candidate list is unverified, so automatic pruning stops here.
+        if stats["usage_evidence"] != "host_usage_ledger":
+            return {
+                "vault_dir": str(v_dir),
+                "archive_dir": str(a_dir),
+                "pruned_count": 0,
+                "skipped_count": 0,
+                "pruned": [],
+                "skipped": [],
+                "dry_run": True,
+                "refused": True,
+                "reason": "usage_evidence_missing",
             }
         target_skills = stats["dead_skills"]
     else:

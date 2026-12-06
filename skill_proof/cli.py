@@ -799,6 +799,10 @@ def main(argv=None) -> int:
                 print(f"  Selection rate: {res['selection_rate']:.1%} (Selected: {res['status_counts'].get('selected', 0)}, Abstained: {res['status_counts'].get('no_match', 0)})")
                 if res["prune_safe"]:
                     print(f"  Vault skills: {res['vault_skills_count']} total ({res['used_skills_count']} active in telemetry, {res['dead_skills_count']} unused)")
+                    if res.get("saved_by_usage_count"):
+                        print(f"  Host usage ledger: {res['usage_records']} record(s); {res['saved_by_usage_count']} router-silent skill(s) kept alive by real use ({', '.join(res['saved_by_usage'][:6])})")
+                    elif res.get("usage_evidence") != "host_usage_ledger":
+                        print(f"  Host usage ledger: unavailable ({res.get('usage_file')}); unused candidates are unverified — automatic pruning refuses")
                 else:
                     print(f"  Vault skills: {res['vault_skills_count']} total; usage classification unavailable ({res['prune_block_reason']})")
                 print("\nTop invoked skills:")

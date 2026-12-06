@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`audit stats` no longer treats router silence as disuse.** `dead_skills` now cross-checks the
+  host usage ledger (`<hermes home>/skills/.usage.json`, override with `$SKILL_PROOF_USAGE_FILE`)
+  and reports `usage_evidence`, `usage_records`, `router_silent_count`, and `saved_by_usage`. On a
+  live fleet 12 router-silent skills (`memcore`, `trimtok`, `obsidian`, `code-review`, …) were
+  flagged dead while actively loaded by hand. `prune_dead_skills` now refuses automatic archival
+  with `usage_evidence_missing` when no ledger is readable, so a router-only candidate list can
+  never archive live skills.
+
 ### Added
 - **Standalone diagnostics (`skill_proof/doctor.py`, `skill-proof doctor --json`):** Contract 2
   health envelope checking vault integrity, `stub_corrupted` `SKILL.md` files, cross-root drift,

@@ -18,6 +18,11 @@ class TestPruneSafety(unittest.TestCase):
         self.archive = self.root / "archive"
         self.skill("unused-skill")
         self.audit = self.root / "audit.jsonl"
+        # Keep host usage evidence hermetic: never read the real ~/.hermes ledger.
+        self.usage = self.root / "usage.json"
+        env = patch.dict("os.environ", {"SKILL_PROOF_USAGE_FILE": str(self.usage)})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -27,6 +32,11 @@ class TestPruneSafety(unittest.TestCase):
         path.mkdir(parents=True, exist_ok=True)
         (path / "SKILL.md").write_text(f"# {name}\n{marker}\n", encoding="utf-8")
         return path
+
+    def write_usage(self, **entries):
+        payload = {name: {"use_count": count, "last_used_at": "2026-12-06T00:00:00+00:00"}
+                   for name, count in entries.items()}
+        self.usage.write_text(json.dumps(payload), encoding="utf-8")
 
     def write_audit(self, *records):
         self.audit.write_text("".join(json.dumps({"schema": "skill-proof.audit.v1", "status": "selected", **r}) + "\n" for r in records), encoding="utf-8")
@@ -70,8 +80,27 @@ class TestPruneSafety(unittest.TestCase):
             self.assertEqual(cli.main(["audit", "prune", "--audit-path", str(self.audit), "--json"]), 0)
         prune.assert_called_once_with(skills_to_prune=None, audit_path=str(self.audit), dry_run=True)
 
+    def test_host_usage_ledger_saves_router_silent_skills(self):
+        self.skill("hand-loaded")
+        self.write_audit({"selected": "someone-else", "loaded": True})
+        self.write_usage(**{"hand-loaded": 4})
+        stats = audit_stats(audit_path=self.audit, vault_dir=self.vault)
+        self.assertEqual(stats["usage_evidence"], "host_usage_ledger")
+        self.assertIn("hand-loaded", stats["saved_by_usage"])
+        self.assertNotIn("hand-loaded", stats["dead_skills"])
+        self.assertIn("unused-skill", stats["dead_skills"])
+
+    def test_automatic_prune_refuses_without_usage_evidence(self):
+        self.write_audit({"selected": "someone-else", "loaded": True})
+        result = prune_dead_skills(vault_dir=self.vault, archive_dir=self.archive,
+                                   audit_path=self.audit, dry_run=False)
+        self.assertTrue(result["refused"])
+        self.assertEqual(result["reason"], "usage_evidence_missing")
+        self.assertTrue((self.vault / "unused-skill").exists())
+
     def test_archive_collision_preserves_both_existing_and_source_data(self):
         self.write_audit({"selected": "someone-else", "loaded": True})
+        self.write_usage(**{"someone-else": 1})
         dest = self.archive / "unused-skill"
         dest.mkdir(parents=True)
         (dest / "old.txt").write_text("keep archive", encoding="utf-8")
