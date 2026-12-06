@@ -262,6 +262,8 @@ def _compact_context(selection: Selection, mode: str, availability_error: bool) 
         return "Skill list unavailable; availability is unknown."
     if selection.status == "selected" and selection.selected is not None:
         name = selection.selected.skill.name
+        ref = selection.selected.recommended_reference
+        ref_suffix = f' (file_path="{ref}")' if ref else ""
         mapping = {
             "dialogue_reference": f'Previously used: "{name}"; load via skill_view.',
             "dialogue_reference_previous": f'Previously used: "{name}"; load via skill_view.',
@@ -269,8 +271,8 @@ def _compact_context(selection: Selection, mode: str, availability_error: bool) 
             "focus_fallback": f'Focus candidate: "{name}"; load via skill_view if relevant.',
         }
         if mode == "observe":
-            return f'Candidate: "{name}"; use skill_view if needed.'
-        return mapping.get(selection.reason, f'Use skill_view for "{name}" first.')
+            return f'Candidate: "{name}"{ref_suffix}; use skill_view if needed.'
+        return mapping.get(selection.reason, f'Use skill_view for "{name}"{ref_suffix} first.')
     if selection.status == "ambiguous" and selection.candidates:
         c_names = ", ".join(f'"{c.skill.name}"' for c in selection.candidates[:3])
         return f"Relevant skills: {c_names}; use skill_view to load."
@@ -835,11 +837,15 @@ class SkillProofEngine:
                     f'answer directly without it. Otherwise call skill_view with name="{name}".'
                 )
             if self.mode == "observe":
+                ref = selection.selected.recommended_reference
+                ref_note = f' (file_path="{ref}")' if ref else ""
                 return (
-                    f'Skill Proof candidate: "{name}". If you use it, call skill_view with '
+                    f'Skill Proof candidate: "{name}"{ref_note}. If you use it, call skill_view with '
                     f'name="{name}". A load event proves loading only, not compliance or verification.'
                 )
-            return f'Use skill_view for "{name}" first.'
+            ref = selection.selected.recommended_reference
+            ref_suffix = f' (file_path="{ref}")' if ref else ""
+            return f'Use skill_view for "{name}"{ref_suffix} first.'
         if selection.status == "ambiguous":
             if not selection.candidates:
                 return (
