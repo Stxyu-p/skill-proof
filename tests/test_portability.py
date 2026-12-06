@@ -186,6 +186,10 @@ class McpServerTests(unittest.TestCase):
                 "skill_doctor",
                 "skill_vault_status",
                 "skill_overlap",
+                "skill_evolve_queue",
+                "skill_apply_patch",
+                "skill_ledger",
+                "skill_rollback",
             ],
         )
         call = responses[2]["result"]

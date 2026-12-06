@@ -20,7 +20,7 @@ import pathlib
 import sqlite3
 import sys
 import time
-from . import _catalog, core, doctor, vault
+from . import _catalog, core, doctor, evolve, vault
 
 SERVER_INFO = {"name": "skill-proof", "version": core.__version__}
 FALLBACK_PROTOCOL = "2024-11-05"
@@ -30,7 +30,9 @@ SERVER_INSTRUCTIONS = (
     "1. **Route Before Acting (`skill_select`):** Before starting a specialized engineering, research, design, or domain workflow, "
     "call `skill_select` with `query` set to the user's intent (pass `include_content: true` to inline the winning `SKILL.md` in one round-trip).\n"
     "2. **Read or Search When Needed (`skill_read` / `skill_search`):** Call `skill_read` with the selected skill `name` to load its full instructions, "
-    "or `skill_search` to discover top-K matching skills across the Global Skill Vault (`~/.agents/skills`)."
+    "or `skill_search` to discover top-K matching skills across the Global Skill Vault (`~/.agents/skills`).\n"
+    "3. **Governed Self-Improvement (`skill_evolve_queue` / `skill_apply_patch` / `skill_rollback`):** Inspect offline evolution signals "
+    "(router misses, hygiene defects, MemCore lessons) and apply validated, ledgered, junction-safe patches directly into the Canonical Vault."
 )
 
 _ENGINE_CACHE: dict[tuple, core.SkillProofEngine] = {}
@@ -149,6 +151,81 @@ TOOLS = [
                 "roots": _ROOTS_SCHEMA,
                 "min_similarity": {"type": "number"},
                 "limit": {"type": "integer"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "skill_evolve_queue",
+        "description": (
+            "Offline deterministic evolution queue: surfaces vault hygiene defects, router misses/noisy nudges "
+            "from audit.jsonl, and optional read-only MemCore lessons for the host agent to synthesize into patches."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "audit_path": {"type": "string", "description": "Optional override path to audit.jsonl"},
+                "vault_dir": {"type": "string", "description": "Optional override Canonical Vault directory"},
+                "candidates_path": {"type": "string", "description": "Optional skill-proof.candidate.v1 JSONL path"},
+                "include_memcore": {"type": "boolean", "description": "Include accepted MemCore lessons read-only (default: false)"},
+                "limit": {"type": "integer", "description": "Max tickets to return (default: 20)"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "skill_apply_patch",
+        "description": (
+            "Single-writer governed patch/write gate for the Canonical Skill Vault (~/.agents/skills). "
+            "Validates frontmatter, links, bloat, and churn limits; writes atomically in place (junction-safe) "
+            "with pre-write snapshot and ledger proof."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "skill": {"type": "string", "description": "Canonical skill slug in ~/.agents/skills"},
+                "reason": {"type": "string", "description": "Why this skill is evolving"},
+                "rel_path": {"type": "string", "description": "Relative file inside skill dir (default: SKILL.md)"},
+                "content": {"type": "string", "description": "Full file content (mutually exclusive with target+replacement)"},
+                "target": {"type": "string", "description": "Exact existing snippet to replace (surgical patch mode)"},
+                "replacement": {"type": "string", "description": "Replacement snippet for target"},
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence of target (default: false)"},
+                "evidence": {"type": "array", "items": {"type": "string"}, "description": "Supporting evidence refs (e.g. memcore:ID, audit turn)"},
+                "verification_cmd": {"type": "string", "description": "Optional verification command"},
+                "actor": {"type": "string", "description": "Actor name recorded in ledger (default: host-agent)"},
+                "dry_run": {"type": "boolean", "description": "Validate and preview diff without writing (default: false)"},
+                "force": {"type": "boolean", "description": "Override 24h churn guard (default: false)"},
+                "vault_dir": {"type": "string", "description": "Optional override Canonical Vault directory"},
+                "state_dir": {"type": "string", "description": "Optional override ledger/snapshot directory"},
+            },
+            "required": ["skill", "reason"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "skill_ledger",
+        "description": "Read recent governed evolution entries from the Skill Proof Vault ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "skill": {"type": "string", "description": "Optional filter by skill slug"},
+                "limit": {"type": "integer", "description": "Max entries to return (default: 20)"},
+                "state_dir": {"type": "string", "description": "Optional override ledger directory"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "skill_rollback",
+        "description": "Junction-safe atomic rollback of a ledgered Skill Proof Vault patch by entry_id or latest skill entry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entry_id": {"type": "string", "description": "Specific ledger entry ID to roll back"},
+                "skill": {"type": "string", "description": "Roll back latest patch for this skill if entry_id omitted"},
+                "dry_run": {"type": "boolean", "description": "Preview rollback without writing (default: false)"},
+                "vault_dir": {"type": "string", "description": "Optional override Canonical Vault directory"},
+                "state_dir": {"type": "string", "description": "Optional override ledger/snapshot directory"},
             },
             "additionalProperties": False,
         },
@@ -379,6 +456,58 @@ def _tool_overlap(parameters):
     return core.overlap_report(catalog, min_similarity=min_sim, limit=limit)
 
 
+def _tool_evolve_queue(parameters):
+    return evolve.evolve_queue(
+        audit_path=parameters.get("audit_path"),
+        vault_dir=parameters.get("vault_dir"),
+        candidates_path=parameters.get("candidates_path"),
+        include_memcore=bool(parameters.get("include_memcore", False)),
+        limit=int(parameters.get("limit", 20)),
+    )
+
+
+def _tool_apply_patch(parameters):
+    skill = parameters.get("skill")
+    if not isinstance(skill, str) or not skill.strip():
+        raise ValueError("skill must be a non-empty string")
+    return evolve.apply_patch(
+        skill,
+        reason=str(parameters.get("reason") or ""),
+        content=parameters.get("content"),
+        target=parameters.get("target"),
+        replacement=parameters.get("replacement"),
+        replace_all=bool(parameters.get("replace_all", False)),
+        rel_path=str(parameters.get("rel_path") or "SKILL.md"),
+        actor=str(parameters.get("actor") or "host-agent"),
+        evidence=parameters.get("evidence"),
+        verification_cmd=str(parameters.get("verification_cmd") or ""),
+        vault_dir=parameters.get("vault_dir"),
+        state_dir=parameters.get("state_dir"),
+        dry_run=bool(parameters.get("dry_run", False)),
+        force=bool(parameters.get("force", False)),
+    )
+
+
+def _tool_ledger(parameters):
+    rows = evolve.read_ledger(
+        state_dir=parameters.get("state_dir"),
+        skill=parameters.get("skill"),
+        limit=int(parameters.get("limit", 20)),
+    )
+    return {"count": len(rows), "entries": rows}
+
+
+def _tool_rollback(parameters):
+    return evolve.rollback_patch(
+        entry_id=parameters.get("entry_id"),
+        skill=parameters.get("skill"),
+        actor="host-agent",
+        state_dir=parameters.get("state_dir"),
+        vault_dir=parameters.get("vault_dir"),
+        dry_run=bool(parameters.get("dry_run", False)),
+    )
+
+
 _TOOLS = {
     "skill_roots": _tool_roots,
     "skill_scan": _tool_scan,
@@ -388,6 +517,10 @@ _TOOLS = {
     "skill_doctor": _tool_doctor,
     "skill_vault_status": _tool_vault_status,
     "skill_overlap": _tool_overlap,
+    "skill_evolve_queue": _tool_evolve_queue,
+    "skill_apply_patch": _tool_apply_patch,
+    "skill_ledger": _tool_ledger,
+    "skill_rollback": _tool_rollback,
 }
 
 

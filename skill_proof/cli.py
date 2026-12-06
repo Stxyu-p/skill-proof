@@ -518,6 +518,40 @@ def main(argv=None) -> int:
     crystallize_parser = subparsers.add_parser("crystallize", parents=[common], help="crystallize execution trace into verified SKILL.md")
     _add_crystallize_args(crystallize_parser)
 
+    evolve_parser = subparsers.add_parser(
+        "evolve",
+        parents=[common],
+        help="offline governed skill evolution: queue signals, single-writer patch gate, ledger, rollback",
+    )
+    evolve_parser.add_argument(
+        "evolve_action",
+        nargs="?",
+        default="queue",
+        choices=("queue", "patch", "ledger", "rollback"),
+        help="evolution action (default: queue)",
+    )
+    evolve_parser.add_argument("--skill", dest="skill_name", default=None, help="canonical skill slug in vault")
+    evolve_parser.add_argument("--rel-path", default="SKILL.md", help="relative path inside skill dir (default: SKILL.md)")
+    evolve_parser.add_argument("--reason", default="", help="why this skill is being evolved")
+    evolve_parser.add_argument("--content-file", default=None, help="path to full replacement content file (or '-' for stdin)")
+    evolve_parser.add_argument("--target", default=None, help="exact target text to replace in surgical patch mode")
+    evolve_parser.add_argument("--replacement", default=None, help="replacement text for --target")
+    evolve_parser.add_argument("--replace-all", action="store_true", help="replace every occurrence of --target")
+    evolve_parser.add_argument("--evidence", action="append", default=None, help="evidence reference (repeatable)")
+    evolve_parser.add_argument("--verification-cmd", default="", help="verification command for proof metadata")
+    evolve_parser.add_argument("--actor", default="cli", help="actor recorded in vault ledger")
+    evolve_parser.add_argument("--entry-id", default=None, help="ledger entry ID for rollback")
+    evolve_parser.add_argument("--audit-path", default=None, help="audit.jsonl path for evolve queue")
+    evolve_parser.add_argument("--candidates", default=None, help="skill-proof.candidate.v1 JSONL path")
+    evolve_parser.add_argument("--include-memcore", action="store_true", help="include accepted MemCore lessons (read-only)")
+    evolve_parser.add_argument("--memcore-db", default=None, help="override MemCore SQLite path (read-only)")
+    evolve_parser.add_argument("--vault", default=None, help="override vault directory (default: ~/.agents/skills)")
+    evolve_parser.add_argument("--state-dir", default=None, help="override ledger/snapshots directory (default: ~/.skill-proof)")
+    evolve_parser.add_argument("--limit", type=int, default=20, help="max tickets or ledger entries (default: 20)")
+    evolve_parser.add_argument("--dry-run", action="store_true", help="preview without writing to disk")
+    evolve_parser.add_argument("--force", action="store_true", help="override 24h churn guard")
+    evolve_parser.add_argument("--hermes-desc-limit", action="store_true", help="enforce <=60-char description limit")
+
     mine_parser = subparsers.add_parser("mine", parents=[common], help="mine repeatable commands from telemetry into candidate skills (alias for crystallize)")
     _add_crystallize_args(mine_parser)
 
@@ -588,6 +622,122 @@ def main(argv=None) -> int:
             except Exception:
                 pass
         return rc
+
+    if args.command == "evolve":
+        from . import evolve as _evolve_mod
+
+        action = getattr(args, "evolve_action", "queue")
+        v_dir = getattr(args, "vault", None) or None
+        s_dir = getattr(args, "state_dir", None) or None
+        as_json = bool(getattr(args, "json", False))
+
+        if action == "queue":
+            try:
+                res = _evolve_mod.evolve_queue(
+                    audit_path=getattr(args, "audit_path", None),
+                    vault_dir=v_dir,
+                    candidates_path=getattr(args, "candidates", None),
+                    include_memcore=bool(getattr(args, "include_memcore", False)),
+                    memcore_db=getattr(args, "memcore_db", None),
+                    limit=int(getattr(args, "limit", 20) or 20),
+                )
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else f"error: {exc}", file=sys.stderr if not as_json else sys.stdout)
+                return 2
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"Skill Proof Evolution Queue ({res['ticket_count']} tickets; {res['audit_turns']} audit turns):")
+                for t in res["tickets"]:
+                    sk = t.get("skill") or "<unassigned>"
+                    print(f"  [{t['priority'].upper():<6}] {t['kind']:<20} {sk:<28} — {t['reason']}")
+                if not res["tickets"]:
+                    print("  ✓ Vault clean; no pending evolution tickets.")
+            return 0
+
+        if action == "ledger":
+            rows = _evolve_mod.read_ledger(
+                state_dir=s_dir,
+                skill=getattr(args, "skill_name", None),
+                limit=int(getattr(args, "limit", 20) or 20),
+            )
+            if as_json:
+                print(json.dumps({"count": len(rows), "entries": rows}, indent=2, ensure_ascii=False))
+            else:
+                print(f"Skill Proof Vault Ledger ({len(rows)} entries):")
+                for r in rows:
+                    print(
+                        f"  {r.get('id')}  {r.get('ts')}  {r.get('action'):<8}  "
+                        f"{r.get('skill')}/{r.get('rel_path')}  ({r.get('actor')}) — {r.get('reason')}"
+                    )
+            return 0
+
+        if action == "rollback":
+            try:
+                res = _evolve_mod.rollback_patch(
+                    entry_id=getattr(args, "entry_id", None),
+                    skill=getattr(args, "skill_name", None),
+                    actor=getattr(args, "actor", "cli"),
+                    state_dir=s_dir,
+                    vault_dir=v_dir,
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                )
+            except (ValueError, PermissionError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}) if as_json else f"error: {exc}", file=sys.stderr if not as_json else sys.stdout)
+                return 1
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                prefix = "[dry-run] " if res.get("dry_run") else ""
+                print(f"{prefix}Rolled back {res['skill']} (entry {res['rolled_back_id']}) -> {res['target_file']}")
+            return 0
+
+        if action == "patch":
+            skill_name = getattr(args, "skill_name", None)
+            if not skill_name:
+                print("error: --skill is required for evolve patch", file=sys.stderr)
+                return 2
+            content_val = None
+            cfile = getattr(args, "content_file", None)
+            if cfile:
+                content_val = sys.stdin.read() if cfile == "-" else pathlib.Path(cfile).expanduser().read_text(encoding="utf-8")
+            try:
+                res = _evolve_mod.apply_patch(
+                    skill_name,
+                    reason=getattr(args, "reason", ""),
+                    content=content_val,
+                    target=getattr(args, "target", None),
+                    replacement=getattr(args, "replacement", None),
+                    replace_all=bool(getattr(args, "replace_all", False)),
+                    rel_path=getattr(args, "rel_path", "SKILL.md"),
+                    actor=getattr(args, "actor", "cli"),
+                    evidence=getattr(args, "evidence", None),
+                    verification_cmd=getattr(args, "verification_cmd", ""),
+                    vault_dir=v_dir,
+                    state_dir=s_dir,
+                    enforce_hermes_desc_limit=bool(getattr(args, "hermes_desc_limit", False)),
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                    force=bool(getattr(args, "force", False)),
+                )
+            except (ValueError, PermissionError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}) if as_json else f"error: {exc}", file=sys.stderr if not as_json else sys.stdout)
+                return 1
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                if not res.get("ok"):
+                    print(f"Patch rejected for '{res['skill']}':")
+                    for v in res.get("violations", []):
+                        print(f"  ✗ {v}")
+                elif not res.get("changed"):
+                    print(f"No change for '{res['skill']}': {res.get('message')}")
+                else:
+                    prefix = "[dry-run] " if res.get("dry_run") else ""
+                    diff = res.get("diff") or {}
+                    print(f"{prefix}{res['action'].title()} '{res['skill']}/{res['rel_path']}' (+{diff.get('added', 0)}/-{diff.get('removed', 0)} lines)")
+                    if res.get("entry_id"):
+                        print(f"  Ledger entry: {res['entry_id']} (proof: {res['proof_hash'][:12]}...)")
+            return 0 if res.get("ok") else 1
 
     if args.command == "audit":
         action = getattr(args, "audit_action", "stats")
