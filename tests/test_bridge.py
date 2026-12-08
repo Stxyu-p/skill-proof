@@ -128,7 +128,9 @@ class BridgeTests(unittest.TestCase):
             workspace.mkdir()
 
             with mock.patch.object(pathlib.Path, "home", return_value=home_path):
-                actions = bridge.sync_global_trinity_habits(workspace_dir=workspace)
+                actions = bridge.sync_global_trinity_habits(
+                    workspace_dir=workspace, include_trinity=True
+                )
             self.assertTrue(any("added" in a or "updated" in a for a in actions))
 
             claude = (home_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
@@ -138,6 +140,26 @@ class BridgeTests(unittest.TestCase):
             shared = (workspace / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn(bridge.TRINITY_HABIT_SECTION, shared)
             self.assertIn("| Engine |", shared)
+
+    def test_standalone_sync_never_assumes_peer_engines(self):
+        """Without memcore/trimtok the section must stay skill-proof-only on every machine."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="skill_proof_solo_") as home:
+            home_path = pathlib.Path(home)
+            (home_path / ".claude").mkdir()
+            workspace = home_path / "workspace"
+            workspace.mkdir()
+
+            with mock.patch.object(pathlib.Path, "home", return_value=home_path):
+                bridge.sync_global_trinity_habits(workspace_dir=workspace, include_trinity=False)
+
+            claude = (home_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
+            shared = (workspace / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn(bridge.SKILL_PROOF_ONLY_HABIT_SECTION, claude)
+            self.assertIn(bridge.SKILL_PROOF_ONLY_HABIT_SECTION, shared)
+            self.assertNotIn("Global Agent Trinity", claude)
+            self.assertNotIn("Global Agent Trinity", shared)
 
     def test_run_hook_enforces_active_turn_policy_store(self):
         store = core.InMemoryPolicyStore(
