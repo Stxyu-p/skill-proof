@@ -10,9 +10,38 @@ import json
 import os
 import pathlib
 import shutil
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from . import _catalog, _compliance, vault
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp from a ledger or audit row; None when unusable."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _last_selected_by_skill(records: list[dict[str, Any]]) -> dict[str, datetime]:
+    """Newest router-selection timestamp per skill — selection is use, not silence."""
+    newest: dict[str, datetime] = {}
+    for record in records:
+        name = record.get("selected")
+        if not isinstance(name, str) or not name:
+            continue
+        ts = _parse_ts(record.get("ts"))
+        if ts is None:
+            continue
+        current = newest.get(name)
+        if current is None or ts > current:
+            newest[name] = ts
+    return newest
 
 
 def _default_usage_file() -> pathlib.Path:
@@ -53,6 +82,7 @@ def audit_stats(
     audit_path: Optional[pathlib.Path | str] = None,
     vault_dir: Optional[pathlib.Path | str] = None,
     usage_path: Optional[pathlib.Path | str] = None,
+    stale_after_days: Optional[int] = None,
 ) -> dict[str, Any]:
     default_audit = _catalog.default_hermes_home() / "plugin-data" / "skill-proof" / "audit.jsonl"
     a_path = pathlib.Path(audit_path).expanduser() if audit_path else default_audit
@@ -120,6 +150,22 @@ def audit_stats(
         used_skills_count = None
         dead_skills_count = None
 
+    stale_by_age: list[str] = []
+    stale_last_seen: dict[str, str] = {}
+    if stale_after_days is not None and stale_after_days >= 0 and ledger:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=int(stale_after_days))
+        selected_ts = _last_selected_by_skill(records)
+        for skill_name in vault_skills:
+            record = ledger.get(skill_name) or ledger.get(ledger_folded.get(skill_name.casefold(), ""), {})
+            last = _parse_ts(record.get("last_used_at"))
+            selected = selected_ts.get(skill_name)
+            if selected is not None and (last is None or selected > last):
+                last = selected
+            if last is None or last >= cutoff:
+                continue
+            stale_by_age.append(skill_name)
+            stale_last_seen[skill_name] = last.isoformat()
+
     return {
         "audit_path": str(a_path),
         "vault_dir": str(v_dir),
@@ -143,6 +189,10 @@ def audit_stats(
         "used_skills_count": used_skills_count,
         "dead_skills_count": dead_skills_count,
         "dead_skills": dead_skills,
+        "stale_after_days": stale_after_days,
+        "stale_by_age_count": len(stale_by_age) if stale_after_days is not None else None,
+        "stale_by_age": sorted(stale_by_age),
+        "stale_last_seen": stale_last_seen,
     }
 
 
@@ -244,6 +294,7 @@ def prune_dead_skills(
     dry_run: bool = True,
     audit_path: Optional[pathlib.Path | str] = None,
     usage_path: Optional[pathlib.Path | str] = None,
+    stale_after_days: Optional[int] = None,
 ) -> dict[str, Any]:
     v_dir = (pathlib.Path(vault_dir).expanduser() if vault_dir else vault.get_vault_root()).resolve()
     a_dir = (pathlib.Path(archive_dir).expanduser() if archive_dir else v_dir.parent / "archive").resolve()
@@ -262,7 +313,10 @@ def prune_dead_skills(
             pass
 
     if skills_to_prune is None:
-        stats = audit_stats(audit_path=audit_path, vault_dir=v_dir, usage_path=usage_path)
+        stats = audit_stats(
+            audit_path=audit_path, vault_dir=v_dir, usage_path=usage_path,
+            stale_after_days=stale_after_days,
+        )
         if not stats["prune_safe"]:
             return {
                 "vault_dir": str(v_dir),
@@ -289,7 +343,9 @@ def prune_dead_skills(
                 "refused": True,
                 "reason": "usage_evidence_missing",
             }
-        target_skills = stats["dead_skills"]
+        target_skills = list(dict.fromkeys(
+            list(stats["dead_skills"]) + list(stats.get("stale_by_age") or [])
+        ))
     else:
         target_skills = list(skills_to_prune)
 

@@ -486,6 +486,10 @@ def main(argv=None) -> int:
     audit_parser.add_argument("--skill", dest="skill_name", default=None, help="specific skill to prune")
     audit_parser.add_argument("--dry-run", action="store_true", help="report candidates without modifying disk (default)")
     audit_parser.add_argument("--apply", action="store_true", help="explicitly archive the listed candidates")
+    audit_parser.add_argument(
+        "--stale-after-days", dest="stale_after_days", type=int, default=None,
+        help="opt-in age decay: also flag skills unused for N+ days (off by default)",
+    )
     bridge_parser = subparsers.add_parser("bridge", parents=[common], help="connect or inspect host agent workspaces")
     bridge_parser.add_argument("bridge_action", nargs="?", default="status", choices=("status", "init", "install", "remove", "ai-setup"))
     bridge_parser.add_argument("--host", default="auto")
@@ -790,8 +794,9 @@ def main(argv=None) -> int:
     if args.command == "audit":
         action = getattr(args, "audit_action", "stats")
         a_path = getattr(args, "audit_path", "") or None
+        stale_days = getattr(args, "stale_after_days", None)
         if action == "stats":
-            res = prune.audit_stats(audit_path=a_path)
+            res = prune.audit_stats(audit_path=a_path, stale_after_days=stale_days)
             if getattr(args, "json", False):
                 print(json.dumps(res, indent=2, ensure_ascii=False))
             else:
@@ -814,6 +819,13 @@ def main(argv=None) -> int:
                         print(f"  • {d}")
                     if len(res["dead_skills"]) > 10:
                         print(f"  ... and {len(res['dead_skills'])-10} more")
+                if res.get("stale_after_days") is not None:
+                    stale = res.get("stale_by_age") or []
+                    print(f"\nStale by age (unused > {res['stale_after_days']}d): {len(stale)}")
+                    for d in stale[:10]:
+                        print(f"  • {d}  (last seen {res['stale_last_seen'].get(d, '?')})")
+                    if len(stale) > 10:
+                        print(f"  ... and {len(stale)-10} more")
             return 0
         if action == "misses":
             res = prune.audit_misses(audit_path=a_path)
@@ -848,6 +860,7 @@ def main(argv=None) -> int:
                 skills_to_prune=target_skills,
                 audit_path=a_path,
                 dry_run=dry_run,
+                stale_after_days=stale_days,
             )
             if getattr(args, "json", False):
                 print(json.dumps(res, indent=2, ensure_ascii=False))

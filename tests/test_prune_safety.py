@@ -3,6 +3,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from skill_proof import cli
@@ -78,7 +79,9 @@ class TestPruneSafety(unittest.TestCase):
             "skipped_count": 0, "pruned": [], "skipped": [], "dry_run": True,
         }) as prune:
             self.assertEqual(cli.main(["audit", "prune", "--audit-path", str(self.audit), "--json"]), 0)
-        prune.assert_called_once_with(skills_to_prune=None, audit_path=str(self.audit), dry_run=True)
+        prune.assert_called_once_with(
+            skills_to_prune=None, audit_path=str(self.audit), dry_run=True, stale_after_days=None
+        )
 
     def test_host_usage_ledger_saves_router_silent_skills(self):
         self.skill("hand-loaded")
@@ -109,6 +112,83 @@ class TestPruneSafety(unittest.TestCase):
         self.assertEqual((dest / "old.txt").read_text(encoding="utf-8"), "keep archive")
         self.assertTrue((self.vault / "unused-skill" / "SKILL.md").exists())
         self.assertIn("archive_destination_exists", [x["reason"] for x in result["skipped"]])
+
+
+class TestAgeDecay(unittest.TestCase):
+    """Opt-in age decay: unused-for-N-days is a different claim than never-used."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.vault = self.root / "vault"
+        self.vault.mkdir()
+        self.archive = self.root / "archive"
+        self.audit = self.root / "audit.jsonl"
+        self.usage = self.root / "usage.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def skill(self, name):
+        path = self.vault / name
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+
+    def usage_for(self, name, days_ago, count=3):
+        stamp = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+        payload = {name: {"use_count": count, "last_used_at": stamp}}
+        self.usage.write_text(json.dumps(payload), encoding="utf-8")
+
+    def audit_for(self, name, days_ago):
+        stamp = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+        self.audit.write_text(
+            json.dumps({"schema": "skill-proof.audit.v1", "status": "selected",
+                        "selected": name, "ts": stamp}) + "\n",
+            encoding="utf-8",
+        )
+
+    def stats(self, **kw):
+        return audit_stats(vault_dir=self.vault, audit_path=self.audit, usage_path=self.usage, **kw)
+
+    def test_off_by_default(self):
+        self.skill("old-skill")
+        self.audit_for("someone-else", 1)
+        self.usage_for("old-skill", 400)
+        res = self.stats()
+        self.assertIsNone(res["stale_by_age_count"])
+        self.assertEqual(res["stale_by_age"], [])
+
+    def test_flags_use_older_than_window(self):
+        self.skill("old-skill")
+        self.audit_for("someone-else", 1)
+        self.usage_for("old-skill", 40)
+        res = self.stats(stale_after_days=30)
+        self.assertEqual(res["stale_by_age"], ["old-skill"])
+        self.assertEqual(res["stale_by_age_count"], 1)
+        self.assertIn("old-skill", res["stale_last_seen"])
+
+    def test_keeps_recent_use(self):
+        self.skill("fresh-skill")
+        self.audit_for("someone-else", 1)
+        self.usage_for("fresh-skill", 2)
+        self.assertEqual(self.stats(stale_after_days=30)["stale_by_age"], [])
+
+    def test_recent_router_selection_rescues_an_old_ledger_entry(self):
+        self.skill("selected-recently")
+        self.usage_for("selected-recently", 90)
+        self.audit_for("selected-recently", 1)
+        self.assertEqual(self.stats(stale_after_days=30)["stale_by_age"], [])
+
+    def test_prune_targets_stale_skill_when_age_decay_requested(self):
+        self.skill("old-skill")
+        self.audit_for("someone-else", 1)
+        self.usage_for("old-skill", 40)
+        result = prune_dead_skills(
+            vault_dir=self.vault, archive_dir=self.archive,
+            audit_path=self.audit, usage_path=self.usage,
+            dry_run=True, stale_after_days=30,
+        )
+        self.assertIn("old-skill", [item["skill"] for item in result["pruned"]])
 
 
 if __name__ == "__main__":
