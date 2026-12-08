@@ -210,6 +210,63 @@ class ProofEngineAndPluginTests(unittest.TestCase):
         self.assertIn("[FAILED] TEST_EXECUTED", report_text)
 
 
+class _GhReadContext(FakeContext):
+    """FakeContext whose host list contains the temp skill, not python-tdd."""
+
+    def dispatch_tool(self, name, args):
+        assert name == 'skills_list'
+        return json.dumps({'success': True, 'skills': [{'name': 'gh-read'}]})
+
+
+class CommandPinnedContractPluginTests(unittest.TestCase):
+    """End-to-end: the plugin must capture args.command and pin it in the verdict."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory(prefix="skill_proof_cmd_")
+        self.root = pathlib.Path(self.tempdir.name)
+        (self.root / "gh-read").mkdir()
+        contract = {
+            "schema_version": "skill-proof.contract.v1",
+            "requirements": [{
+                "id": "REMOTE_STATE_READ",
+                "description": "fresh gh read",
+                "verifier": "tool_result",
+                "tool": "terminal",
+                "expected": {"exit_code": 0, "command_contains": "gh pr view"},
+            }],
+        }
+        (self.root / "gh-read" / "SKILL.md").write_text(
+            "---\nname: gh-read\ndescription: Read remote PR state with gh\n"
+            f"proof_contract: {json.dumps(contract)}\n---\nRead with gh pr view.\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def _run_turn(self, ctx, command):
+        ctx.hooks["pre_llm_call"](session_id="s_cmd", task_id="k1", turn_id="t1", user_message="Use $gh-read")
+        ctx.hooks["on_skill_lifecycle"](action="loaded", session_id="s_cmd", task_id="k1", skill_name="gh-read", provenance="local")
+        ctx.hooks["pre_tool_call"](session_id="s_cmd", task_id="k1", turn_id="t1", tool_name="terminal", tool_call_id="c1", args={"command": command})
+        ctx.hooks["post_tool_call"](session_id="s_cmd", task_id="k1", turn_id="t1", tool_name="terminal", tool_call_id="c1", args={"command": command}, result=json.dumps({"exit_code": 0}), status="success")
+
+    def test_unrelated_successful_command_does_not_verify(self):
+        ctx = _GhReadContext({"skill_roots": [str(self.root)], "mode": "nudge"})
+        plugin = plugin_module.register(ctx)
+        self._run_turn(ctx, "ls -la")
+        receipt = plugin.engine.receipt(turn_id="t1")
+        self.assertEqual(receipt["proof"]["verdict"], "NEEDS_REVIEW")
+        self.assertEqual(receipt["proof"]["requirements"][0]["status"], "unverified")
+
+    def test_pinned_command_verifies(self):
+        ctx = _GhReadContext({"skill_roots": [str(self.root)], "mode": "nudge"})
+        plugin = plugin_module.register(ctx)
+        self._run_turn(ctx, "gh pr view 12 --json state")
+        receipt = plugin.engine.receipt(turn_id="t1")
+        self.assertEqual(receipt["proof"]["verdict"], "PASS")
+        self.assertEqual(receipt["proof"]["requirements"][0]["status"], "verified")
+
+
 class Phase2And3GoalRunAndClaimGuardTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory(prefix="skill_proof_phase23_")
@@ -325,6 +382,80 @@ class Phase2And3GoalRunAndClaimGuardTests(unittest.TestCase):
         self.assertIn("GoalRun closed", plugin.handle_command("reset"))
         self.assertIn("sess_A", plugin.engine._goal_runs)
         self.assertNotIn("sess_B", plugin.engine._goal_runs)
+
+
+class CommandMatchTests(unittest.TestCase):
+    """tool_result may pin the command, not just the tool name."""
+
+    def _contract(self, expected):
+        return parse_contract({
+            "schema_version": "skill-proof.contract.v1",
+            "requirements": [{
+                "id": "GH_READ",
+                "description": "fresh gh read",
+                "verifier": "tool_result",
+                "tool": "terminal",
+                "expected": expected,
+            }],
+        })
+
+    def test_parse_reads_command_contains_from_expected(self):
+        contract = self._contract({"exit_code": 0, "command_contains": "gh pr view"})
+        self.assertEqual(contract.requirements[0].command_contains, "gh pr view")
+
+    def test_parse_reads_command_contains_from_top_level(self):
+        contract = parse_contract({"requirements": [{
+            "id": "A", "verifier": "tool_result", "tool": "terminal", "command_contains": "gh",
+        }]})
+        self.assertEqual(contract.requirements[0].command_contains, "gh")
+
+    def test_blank_command_contains_is_ignored(self):
+        contract = self._contract({"exit_code": 0, "command_contains": "   "})
+        self.assertIsNone(contract.requirements[0].command_contains)
+
+    def test_only_matching_command_verifies(self):
+        contract = self._contract({"exit_code": 0, "command_contains": "gh pr view"})
+        events = [
+            ExecutionEvent("evt_001", "ev_001", "c1", "terminal", "post", "success", exit_code=0, command="ls -la"),
+            ExecutionEvent("evt_002", "ev_002", "c2", "terminal", "post", "success", exit_code=0, command="gh pr view 12 --json state"),
+        ]
+        report = evaluate_contract(contract, events)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["requirements"][0]["evidence_refs"], ["ev_002"])
+
+    def test_non_matching_command_is_unverified_never_pass(self):
+        contract = self._contract({"exit_code": 0, "command_contains": "gh pr view"})
+        events = [
+            ExecutionEvent("evt_001", "ev_001", "c1", "terminal", "post", "success", exit_code=0, command="rm -rf build"),
+        ]
+        report = evaluate_contract(contract, events)
+        self.assertEqual(report["verdict"], "NEEDS_REVIEW")
+        self.assertEqual(report["requirements"][0]["status"], "unverified")
+        self.assertEqual(report["requirements"][0]["evidence_refs"], [])
+
+    def test_matching_command_with_bad_exit_code_fails(self):
+        contract = self._contract({"exit_code": 0, "command_contains": "gh pr view"})
+        events = [
+            ExecutionEvent("evt_001", "ev_001", "c1", "terminal", "post", "failed", exit_code=1, command="gh pr view 12"),
+        ]
+        report = evaluate_contract(contract, events)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["requirements"][0]["status"], "failed")
+
+    def test_command_match_is_case_insensitive(self):
+        contract = self._contract({"exit_code": 0, "command_contains": "gh pr view"})
+        events = [
+            ExecutionEvent("evt_001", "ev_001", "c1", "terminal", "post", "success", exit_code=0, command="GH PR VIEW 12"),
+        ]
+        self.assertEqual(evaluate_contract(contract, events)["verdict"], "PASS")
+
+    def test_extract_event_command_bounds_and_prefers_command_key(self):
+        from skill_proof._proof import extract_event_command
+        self.assertEqual(extract_event_command({"command": "  gh pr view  "}), "gh pr view")
+        self.assertEqual(extract_event_command({"cmd": "pytest -q"}), "pytest -q")
+        self.assertEqual(extract_event_command({}), "")
+        self.assertEqual(extract_event_command(None), "")
+        self.assertEqual(len(extract_event_command({"command": "x" * 900})), 300)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`command_contains` pins a proof requirement to the command, not just the tool.** A
+  `tool_result` requirement may now carry `expected.command_contains` (or a top-level
+  `command_contains`): the evaluator keeps only the `post` events for that tool whose captured
+  command contains the string, case-insensitively, and reports `unverified` — never `PASS` — when
+  no execution matched. `ExecutionEvent` carries a bounded (300-char, whitespace-normalized)
+  `command` captured from `args.command` / `cmd` / `script` on both the pre and post hooks, so
+  `gh pr view 12` verifies a contract that `rm -rf build` cannot. Commands stay in memory only:
+  `audit.jsonl` still records just `proof_verdict`.
+
 ### Fixed
 - **Ambiguous matches no longer tell the model to interrupt the user.** The ambiguous hint used to
   read "Ask which skill to load", an imperative that fired on 3.8% of turns (26/692) — including

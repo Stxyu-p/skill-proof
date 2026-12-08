@@ -164,6 +164,7 @@ try:
         ProofContract,
         check_claim_contradiction,
         evaluate_contract,
+        extract_event_command,
         extract_event_path,
         parse_contract,
     )
@@ -1355,6 +1356,7 @@ class SkillProofEngine:
         call_id: str = "",
         exit_code: Optional[int] = None,
         path: str = "",
+        command: str = "",
     ) -> None:
         run = self._goal_runs.get(state.session_id) if state.run_id else None
         if run is not None and run.run_id == state.run_id:
@@ -1371,6 +1373,7 @@ class SkillProofEngine:
                 exit_code=exit_code,
                 path=path,
                 run_id=run.run_id,
+                command=command,
             )
             if phase == "pre" and status == "allowed":
                 key = call_id or f"anon:{idx}:{tool}"
@@ -1407,6 +1410,7 @@ class SkillProofEngine:
                 status=status,
                 exit_code=exit_code,
                 path=path,
+                command=command,
             )
         )
 
@@ -1463,6 +1467,7 @@ class SkillProofEngine:
                         status="blocked",
                         call_id=f"{session_id}:{task_id}:{tool_call_id}" if tool_call_id else "",
                         path=extract_event_path(args),
+                        command=extract_event_command(args),
                     )
                     return GuardResult(
                         False,
@@ -1487,6 +1492,7 @@ class SkillProofEngine:
                                 status="blocked",
                                 call_id=f"{session_id}:{task_id}:{tool_call_id}" if tool_call_id else "",
                                 path=extract_event_path(args),
+                                command=extract_event_command(args),
                             )
                             return GuardResult(
                                 False,
@@ -1502,6 +1508,7 @@ class SkillProofEngine:
                 status="allowed",
                 call_id=f"{session_id}:{task_id}:{tool_call_id}" if tool_call_id else "",
                 path=extract_event_path(args),
+                command=extract_event_command(args),
             )
             if state.host_loaded_event:
                 return GuardResult(True, "selected_skill_loaded")
@@ -1595,6 +1602,7 @@ class SkillProofEngine:
                 call_id=scoped_id,
                 exit_code=self._extract_exit_code(result),
                 path=extract_event_path(args),
+                command=extract_event_command(args),
             )
             if norm_tool != "skill_view" or state.selection.selected is None:
                 return False

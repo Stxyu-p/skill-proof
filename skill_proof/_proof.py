@@ -39,6 +39,7 @@ class ProofRequirement:
     before: Optional[str] = None
     after: Optional[str] = None
     path: Optional[str] = None
+    command_contains: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class ExecutionEvent:
     path: str = ""
     run_id: str = ""
     trust: str = "runtime_observed"
+    command: str = ""
 
 
 @dataclass
@@ -105,12 +107,20 @@ def parse_contract(raw: Any, *, skill: str = "") -> ProofContract:
             continue
         expected = item.get("expected")
         expected_exit: Optional[int] = 0 if verifier == "tool_result" else None
+        command_contains: Optional[str] = None
         if isinstance(expected, Mapping) and "exit_code" in expected:
             ec = expected.get("exit_code")
             expected_exit = ec if isinstance(ec, int) and not isinstance(ec, bool) else None
         elif "expected_exit_code" in item:
             ec = item.get("expected_exit_code")
             expected_exit = ec if isinstance(ec, int) and not isinstance(ec, bool) else None
+        for source in (expected, item):
+            if command_contains is not None:
+                break
+            if isinstance(source, Mapping):
+                raw_cmd = source.get("command_contains")
+                if isinstance(raw_cmd, str) and raw_cmd.strip():
+                    command_contains = " ".join(raw_cmd.split())[:200]
         reqs.append(
             ProofRequirement(
                 id=req_id,
@@ -122,6 +132,7 @@ def parse_contract(raw: Any, *, skill: str = "") -> ProofContract:
                 before=_norm_id(item.get("before")) or None,
                 after=_norm_id(item.get("after")) or None,
                 path=str(item.get("path") or "").strip() or None,
+                command_contains=command_contains,
             )
         )
     return ProofContract(
@@ -139,6 +150,17 @@ def extract_event_path(args: Optional[Mapping[str, Any]]) -> str:
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip().replace("\\", "/")[-240:]
+    return ""
+
+
+def extract_event_command(args: Optional[Mapping[str, Any]], limit: int = 300) -> str:
+    """Extract a bounded, whitespace-normalized command string from tool args."""
+    if not isinstance(args, Mapping):
+        return ""
+    for key in ("command", "cmd", "script"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())[:limit]
     return ""
 
 
@@ -162,6 +184,18 @@ def _matches_event_spec(ev: ExecutionEvent, spec: Optional[str]) -> bool:
 def _eval_tool_result(req: ProofRequirement, events: Sequence[ExecutionEvent]) -> dict[str, Any]:
     tool = _norm_id(req.tool)
     post = [ev for ev in events if ev.phase == "post" and _norm_id(ev.tool) == tool]
+    if req.command_contains:
+        needle = req.command_contains.casefold()
+        post = [ev for ev in post if needle in str(getattr(ev, "command", "") or "").casefold()]
+        if not post:
+            return {
+                "id": req.id,
+                "description": req.description,
+                "must_pass": req.must_pass,
+                "status": "unverified",
+                "evidence_refs": [],
+                "reason": f"No '{tool}' execution observed matching command '{req.command_contains}'",
+            }
     if not post:
         return {
             "id": req.id,
