@@ -53,22 +53,40 @@ class Allowlist:
 
 
 _DEFAULT_ALLOWLIST_PATH = pathlib.Path.home() / ".skill-proof" / "security-allowlist.json"
+_SHIPPED_ALLOWLIST_PATH = pathlib.Path(__file__).with_name("security-allowlist.json")
+
+
+def _load_allowlist_file(path: pathlib.Path) -> list[dict]:
+    try:
+        if not path.is_file():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get("entries"), list):
+        return data["entries"]
+    return []
 
 
 def load_allowlist(config_path: Optional[pathlib.Path] = None) -> Allowlist:
-    """Read the allowlist JSON if it exists; missing file means empty."""
-    path = pathlib.Path(config_path) if config_path is not None else _DEFAULT_ALLOWLIST_PATH
-    try:
-        if not path.is_file():
-            return Allowlist()
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return Allowlist()
-    if isinstance(data, list):
-        return Allowlist.from_dicts(data)
-    if isinstance(data, dict) and isinstance(data.get("entries"), list):
-        return Allowlist.from_dicts(data["entries"])
-    return Allowlist()
+    """Read the allowlist JSON if it exists; missing file means empty.
+
+    With no explicit path, the shipped default inside the package is merged
+    with the user file at ``~/.skill-proof/security-allowlist.json``; a user
+    entry for the same ``(path, rule_id)`` replaces the shipped one.
+    """
+    if config_path is not None:
+        return Allowlist.from_dicts(_load_allowlist_file(pathlib.Path(config_path)))
+    merged: dict[tuple[str, str], dict] = {}
+    for item in _load_allowlist_file(_SHIPPED_ALLOWLIST_PATH) + _load_allowlist_file(_DEFAULT_ALLOWLIST_PATH):
+        if not isinstance(item, dict):
+            continue
+        key = (str(item.get("path") or "").replace("\\", "/"), str(item.get("rule_id") or ""))
+        if key[0] and key[1]:
+            merged[key] = item
+    return Allowlist.from_dicts(merged.values())
 
 
 def apply_allowlist(
@@ -96,8 +114,12 @@ _RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "destructive-fs",
         "high",
         re.compile(
-            r"(?:\brm\s+(?:-\w*[rf]\w*\s+)+/(?:\s|$|['\"])"
-            r"|\brm\s+(?:-\w*[rf]\w*\s+)+~(?:\s|$|['\"])"
+            # Canonical forms: any absolute-path target (/(?!/)) or home (~),
+            # not just a bare "/" at end of command. Command-substitution
+            # forms such as bash -c "$(curl ...)" stay out of scope for this
+            # line-based triage scanner by design.
+            r"(?:\brm\s+(?:-\w*[rf]\w*\s+)+/(?!/)"
+            r"|\brm\s+(?:-\w*[rf]\w*\s+)+~"
             r"|\bRemove-Item\b[^|\n]*(?:-Recurse|-Force)[^|\n]*(?:[Cc]:\\|~|/(?:\s|$))"
             r"|\bdel\s+/[sq]\b[^|\n]*(?:[Cc]:\\|~))",
             re.IGNORECASE,
@@ -123,7 +145,7 @@ _RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     (
         "unpinned-exec",
         "medium",
-        re.compile(r"(?:\bnpx\s+-y\b|\bpnpm\s+dlx\b(?!\s+\S+@\d)|\bpip\s+install\s+(?!-r\b)(?!.*==))"),
+        re.compile(r"(?:\bnpx\s+-y\b|\bpnpm\s+dlx\b(?!\s+\S+@\d)|\bpip\s+install\s+(?!-r\b)(?!.*==))", re.IGNORECASE),
     ),
     (
         "prompt-injection-style",

@@ -187,7 +187,13 @@ def _parse_yaml_style_contract(text: str) -> Optional[dict[str, Any]]:
                     tail = stripped[1:].strip()
                     if ":" in tail:
                         k, _, v = tail.partition(":")
-                        current[k.strip()] = _yaml_scalar(v)
+                        k = k.strip()
+                        v = v.strip()
+                        if v == "" and not any(ch.isspace() for ch in k):
+                            current[k] = {}
+                            nested_key = k
+                        else:
+                            current[k] = _yaml_scalar(v)
                     i += 1
                     continue
                 if current is None or ":" not in stripped:
@@ -215,6 +221,30 @@ def _parse_yaml_style_contract(text: str) -> Optional[dict[str, Any]]:
     return data
 
 
+def _contract_data_error(data: Mapping[str, Any]) -> Optional[str]:
+    """Return a short reason when recognized contract data drops requirements.
+
+    The legacy :func:`parse_contract` stays lenient; the diagnostic entry
+    point uses this so an author mistake (indent-eaten field, flow-style
+    list, requirement without id/verifier) surfaces as
+    ``contract_parse_failed`` instead of a silent empty contract. An
+    explicitly empty ``requirements: []`` is valid input, not an error.
+    """
+    if "requirements" not in data:
+        return None
+    raw_reqs = data.get("requirements")
+    if not isinstance(raw_reqs, Sequence) or isinstance(raw_reqs, (str, bytes)):
+        return "requirements must be a list of mappings"
+    for index, item in enumerate(raw_reqs[:32]):
+        if not isinstance(item, Mapping):
+            return f"requirements[{index}] must be a mapping"
+        if not str(item.get("id") or "").strip():
+            return f"requirements[{index}] is missing required 'id'"
+        if not _norm_id(item.get("verifier")):
+            return f"requirements[{index}] is missing required 'verifier'"
+    return None
+
+
 def parse_contract_with_diagnostic(
     raw: Any, *, skill: str = ""
 ) -> tuple[ProofContract, Optional[str]]:
@@ -226,6 +256,9 @@ def parse_contract_with_diagnostic(
     """
     name = str(skill or "")
     if isinstance(raw, Mapping):
+        reason = _contract_data_error(raw)
+        if reason is not None:
+            return ProofContract(skill=name), f"contract_parse_failed: {name}: {reason}"
         return _contract_from_data(raw, skill=name), None
     if not isinstance(raw, str) or not raw.strip():
         return ProofContract(skill=name), f"contract_parse_failed: {name}: unsupported contract payload"
@@ -234,6 +267,9 @@ def parse_contract_with_diagnostic(
     except (ValueError, TypeError) as exc:
         yaml_data = _parse_yaml_style_contract(raw)
         if yaml_data is not None:
+            reason = _contract_data_error(yaml_data)
+            if reason is not None:
+                return ProofContract(skill=name), f"contract_parse_failed: {name}: {reason}"
             return _contract_from_data(yaml_data, skill=name), None
         return (
             ProofContract(skill=name),
@@ -241,6 +277,9 @@ def parse_contract_with_diagnostic(
         )
     if not isinstance(data, Mapping):
         return ProofContract(skill=name), f"contract_parse_failed: {name}: contract JSON must be an object"
+    reason = _contract_data_error(data)
+    if reason is not None:
+        return ProofContract(skill=name), f"contract_parse_failed: {name}: {reason}"
     return _contract_from_data(data, skill=name), None
 
 

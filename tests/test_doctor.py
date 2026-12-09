@@ -67,6 +67,29 @@ class DoctorGapChecksTests(unittest.TestCase):
         self.assertEqual(cp["status"], "warn")
         self.assertIn("broken-skill", cp["detail"])
 
+    def test_yaml_contract_with_blank_first_line_parses(self) -> None:
+        from skill_proof._catalog import _parse_skill
+
+        body = (
+            "---\nname: blank-first\ndescription: Use when blank\n"
+            "proof_contract:\n\n"
+            "  schema_version: x\n"
+            "  requirements:\n"
+            "    - id: r1\n"
+            "      verifier: tool_result\n"
+            "---\nBody.\n"
+        )
+        rec = _parse_skill(
+            body.encode("utf-8"),
+            root_id="test",
+            relative_path="blank-first/SKILL.md",
+            root_path=self.vdir,
+            source_path=self.vdir / "blank-first" / "SKILL.md",
+        )
+        self.assertIsNone(rec.proof_contract_error)
+        self.assertIsNotNone(rec.proof_contract)
+        self.assertEqual([r.id for r in rec.proof_contract.requirements], ["r1"])
+
     def test_doctor_warns_on_security_critical(self) -> None:
         _write_skill(
             self.vdir,

@@ -315,10 +315,11 @@ def _parse_skill(
                     cursor += 1
                 skip_until = cursor
                 # Keep indentation: YAML-style contracts need their nesting.
-                # Dedent by the first line's indent so the parser sees a
-                # top-level mapping instead of indented fragments.
+                # Dedent by the first non-blank line's indent so the parser
+                # sees a top-level mapping instead of indented fragments.
                 if parts:
-                    first_indent = len(parts[0]) - len(parts[0].lstrip())
+                    first_nonblank = next((p for p in parts if p.strip()), parts[0])
+                    first_indent = len(first_nonblank) - len(first_nonblank.lstrip())
                     dedented = [p[first_indent:] if len(p) >= first_indent else p.lstrip() for p in parts]
                     proof_contract_raw = "\n".join(dedented).strip()
                 else:
@@ -1278,6 +1279,7 @@ def prioritize_diagnostics(diagnostics: Sequence[Diagnostic]) -> list[Diagnostic
             "unreadable_file",
             "unreadable_skill",
             "invalid_frontmatter",
+            "contract_parse_failed",
             "unsafe_symlink",
             "unsafe_reparse",
             "skill_too_large",
