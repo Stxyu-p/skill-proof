@@ -249,7 +249,7 @@ class VaultIntegrityAndDoctorTests(unittest.TestCase):
     def test_doctor_json_contract_and_mcp_new_tools(self):
         (self.vdir / "good-skill").mkdir(parents=True)
         (self.vdir / "good-skill" / "SKILL.md").write_text(
-            "---\nname: good-skill\ndescription: Clean skill\n---\nBody.\n",
+            "---\nname: good-skill\ndescription: Use when a clean skill is needed\n---\nBody.\n",
             encoding="utf-8",
         )
         fake_hermes = self.root / "absent-hermes"

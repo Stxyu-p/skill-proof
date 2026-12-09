@@ -6,7 +6,7 @@ import pathlib
 import sqlite3
 from typing import Any, Mapping, Optional
 
-from . import _catalog, _compliance, _vector, vault
+from . import _catalog, _compliance, _security, _vector, vault
 
 
 def _package_version() -> str:
@@ -131,6 +131,82 @@ def run_doctor(
             "cross_root_drift",
             "ok",
             f"No cross-root drift or shadowing detected across {len(resolved_roots)} root(s)",
+        ))
+
+    # 3b. contract_parse — broken proof_contract JSON must not vanish silently
+    contract_failures = [d for d in catalog.diagnostics if d.code == "contract_parse_failed"]
+    if contract_failures:
+        sample = ", ".join(d.detail or d.relative_path for d in contract_failures[:3])
+        checks.append(_make_check(
+            "contract_parse",
+            "warn",
+            f"{len(contract_failures)} skill(s) have an unparseable proof_contract ({sample})",
+            "Fix the proof_contract JSON in the listed SKILL.md frontmatter",
+        ))
+    else:
+        checks.append(_make_check(
+            "contract_parse",
+            "ok",
+            f"All proof_contract blocks parse across {len(catalog.skills)} scanned skill(s)",
+        ))
+
+    # 3c. description_quality — routing cue ("Use when ...") in the description
+    missing_cue = [
+        s.name for s in catalog.skills
+        if "use when" not in (s.description or "").casefold()
+    ]
+    if missing_cue:
+        sample = ", ".join(missing_cue[:3])
+        checks.append(_make_check(
+            "description_quality",
+            "warn",
+            f"{len(missing_cue)} skill(s) lack a when-to-use cue in description ({sample})",
+            "Add a 'Use when ...' clause to each description so routing can trigger it",
+        ))
+    else:
+        checks.append(_make_check(
+            "description_quality",
+            "ok",
+            f"Every description carries a when-to-use cue across {len(catalog.skills)} scanned skill(s)",
+        ))
+
+    # 3d. security_scan — pattern scan of skill text; critical/high gate to warn
+    allowlist = _security.load_allowlist()
+    critical_files: list[str] = []
+    high_files: list[str] = []
+    critical_count = 0
+    high_count = 0
+    suppressed_count = 0
+    for skill in catalog.skills:
+        try:
+            text = skill.source_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        findings = _security.scan_skill_text(text, path=skill.relative_path)
+        active, suppressed = _security.apply_allowlist(findings, allowlist)
+        suppressed_count += len(suppressed)
+        for finding in active:
+            if finding.severity == "critical":
+                critical_count += 1
+                if finding.path not in critical_files:
+                    critical_files.append(finding.path)
+            elif finding.severity == "high":
+                high_count += 1
+                if finding.path not in high_files:
+                    high_files.append(finding.path)
+    if critical_count or high_count:
+        sample = ", ".join((critical_files + high_files)[:3])
+        checks.append(_make_check(
+            "security_scan",
+            "warn",
+            f"{critical_count} critical, {high_count} high finding(s) in: {sample} ({suppressed_count} suppressed by allowlist)",
+            "Review flagged patterns or record a reasoned entry in ~/.skill-proof/security-allowlist.json",
+        ))
+    else:
+        checks.append(_make_check(
+            "security_scan",
+            "ok",
+            f"No critical/high findings across {len(catalog.skills)} scanned skill(s) ({suppressed_count} suppressed by allowlist)",
         ))
 
     # 4. audit_chain
