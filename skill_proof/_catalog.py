@@ -746,6 +746,10 @@ def _candidate_agent_roots(
             ("cursor", base_home / ".cursor" / "skills"),
             ("windsurf", base_home / ".codeium" / "windsurf" / "skills"),
             ("kilo", base_home / ".kilo" / "skills"),
+            ("qwen", base_home / ".qwen" / "skills"),
+            ("trae", base_home / ".trae" / "skills"),
+            ("void", base_home / ".void" / "skills"),
+            ("continue", base_home / ".continue" / "skills"),
         ]
     )
     candidates.append(("vault", _canonical_vault_root(None if include_env_vault else base_home)))

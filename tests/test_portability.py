@@ -69,6 +69,25 @@ class RootDetectionTests(unittest.TestCase):
             self.assertEqual(detected["codex"], home / ".codex" / "skills")
             self.assertEqual(detected["gemini-config"], home / ".gemini" / "config" / "skills")
 
+    def test_detects_qwen_trae_void_continue_roots_when_present(self):
+        with tempfile.TemporaryDirectory(prefix="skill_proof_detect_new_") as tmp:
+            home = pathlib.Path(tmp) / "home"
+            for name in ("qwen", "trae", "void", "continue"):
+                (home / f".{name}" / "skills").mkdir(parents=True)
+            detected = core.detect_agent_roots(home=home, hermes_home="")
+            for name in ("qwen", "trae", "void", "continue"):
+                self.assertIn(name, detected)
+                self.assertEqual(detected[name], home / f".{name}" / "skills")
+
+    def test_new_roots_absent_are_not_detected_and_not_created(self):
+        with tempfile.TemporaryDirectory(prefix="skill_proof_detect_absent_") as tmp:
+            home = pathlib.Path(tmp) / "home"
+            home.mkdir(parents=True)
+            detected = core.detect_agent_roots(home=home, hermes_home="")
+            for name in ("qwen", "trae", "void", "continue"):
+                self.assertNotIn(name, detected)
+                self.assertFalse((home / f".{name}").exists())
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
