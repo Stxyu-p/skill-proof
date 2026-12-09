@@ -81,16 +81,7 @@ class GoalRun:
     status: str = "running"
 
 
-def parse_contract(raw: Any, *, skill: str = "") -> ProofContract:
-    """Parse a bounded proof contract dict or JSON string. Never raises."""
-    data: Any = raw
-    if isinstance(raw, str):
-        try:
-            data = json.loads(raw)
-        except (ValueError, TypeError):
-            return ProofContract(skill=str(skill or ""))
-    if not isinstance(data, Mapping):
-        return ProofContract(skill=str(skill or ""))
+def _contract_from_data(data: Mapping[str, Any], *, skill: str = "") -> ProofContract:
     raw_reqs = data.get("requirements")
     if not isinstance(raw_reqs, Sequence) or isinstance(raw_reqs, (str, bytes)):
         return ProofContract(
@@ -140,6 +131,130 @@ def parse_contract(raw: Any, *, skill: str = "") -> ProofContract:
         skill=str(data.get("skill") or skill or ""),
         requirements=tuple(reqs),
     )
+
+
+def _yaml_scalar(value: str) -> Any:
+    v = value.strip()
+    if v in ("[]", "~", "null", "None"):
+        return [] if v == "[]" else None
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+        return v[1:-1]
+    try:
+        return int(v)
+    except ValueError:
+        return v
+
+
+def _parse_yaml_style_contract(text: str) -> Optional[dict[str, Any]]:
+    """Parse a deliberately tiny YAML subset for proof_contract blocks.
+
+    Supports top-level ``key: value`` pairs and a ``requirements:`` block
+    list of flat mappings (one nested ``expected:`` mapping allowed).
+    Returns None when the text is not recognizably a contract mapping.
+    """
+    lines = [ln for ln in text.splitlines()[:300] if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        return None
+    data: dict[str, Any] = {}
+    i = 0
+    saw_key = False
+    while i < len(lines):
+        line = lines[i]
+        if line[:1] in (" ", "\t") or ":" not in line:
+            return None
+        key, _, rest = line.partition(":")
+        key = key.strip()
+        rest = rest.strip()
+        if not key:
+            return None
+        saw_key = True
+        if key == "requirements" and not rest:
+            reqs: list[dict[str, Any]] = []
+            current: Optional[dict[str, Any]] = None
+            nested_key: Optional[str] = None
+            i += 1
+            while i < len(lines):
+                sub = lines[i]
+                stripped = sub.lstrip()
+                if not sub[:1] in (" ", "\t"):
+                    break
+                if stripped.startswith("- ") or stripped == "-":
+                    current = {}
+                    reqs.append(current)
+                    nested_key = None
+                    tail = stripped[1:].strip()
+                    if ":" in tail:
+                        k, _, v = tail.partition(":")
+                        current[k.strip()] = _yaml_scalar(v)
+                    i += 1
+                    continue
+                if current is None or ":" not in stripped:
+                    return None
+                k, _, v = stripped.partition(":")
+                k = k.strip()
+                v = v.strip()
+                if v == "" and not any(ch.isspace() for ch in k):
+                    current[k] = {}
+                    nested_key = k
+                elif nested_key is not None and len(sub) - len(sub.lstrip()) > 4:
+                    block = current.get(nested_key)
+                    if isinstance(block, dict):
+                        block[k] = _yaml_scalar(v)
+                else:
+                    nested_key = None
+                    current[k] = _yaml_scalar(v)
+                i += 1
+            data["requirements"] = reqs
+            continue
+        data[key] = _yaml_scalar(rest) if rest else ""
+        i += 1
+    if not saw_key or not ({"requirements", "schema_version", "skill"} & set(data)):
+        return None
+    return data
+
+
+def parse_contract_with_diagnostic(
+    raw: Any, *, skill: str = ""
+) -> tuple[ProofContract, Optional[str]]:
+    """Like :func:`parse_contract` but reports parse failures instead of
+    silently returning an empty contract.
+
+    JSON is tried first (existing behavior); a deliberately small
+    YAML-style subset is accepted as a fallback. Never raises.
+    """
+    name = str(skill or "")
+    if isinstance(raw, Mapping):
+        return _contract_from_data(raw, skill=name), None
+    if not isinstance(raw, str) or not raw.strip():
+        return ProofContract(skill=name), f"contract_parse_failed: {name}: unsupported contract payload"
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        yaml_data = _parse_yaml_style_contract(raw)
+        if yaml_data is not None:
+            return _contract_from_data(yaml_data, skill=name), None
+        return (
+            ProofContract(skill=name),
+            f"contract_parse_failed: {name}: {exc.__class__.__name__}: {str(exc)[:120]}",
+        )
+    if not isinstance(data, Mapping):
+        return ProofContract(skill=name), f"contract_parse_failed: {name}: contract JSON must be an object"
+    return _contract_from_data(data, skill=name), None
+
+
+def parse_contract(raw: Any, *, skill: str = "") -> ProofContract:
+    """Parse a bounded proof contract dict or JSON string. Never raises."""
+    data: Any = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return ProofContract(skill=str(skill or ""))
+    if not isinstance(data, Mapping):
+        return ProofContract(skill=str(skill or ""))
+    return _contract_from_data(data, skill=str(skill or ""))
 
 
 def extract_event_path(args: Optional[Mapping[str, Any]]) -> str:

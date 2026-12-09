@@ -16,9 +16,9 @@ from functools import lru_cache
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 try:
-    from ._proof import ProofContract, parse_contract
+    from ._proof import ProofContract, parse_contract, parse_contract_with_diagnostic
 except ImportError:
-    from _proof import ProofContract, parse_contract
+    from _proof import ProofContract, parse_contract, parse_contract_with_diagnostic
 
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._: -]{0,126}[A-Za-z0-9._:-])?$")
@@ -107,6 +107,7 @@ class SkillRecord:
     related_skills: tuple[str, ...] = ()
     sub_skills: tuple[tuple[str, str], ...] = ()
     proof_contract: Optional[ProofContract] = None
+    proof_contract_error: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -313,7 +314,15 @@ def _parse_skill(
                     parts.append(subline)
                     cursor += 1
                 skip_until = cursor
-                proof_contract_raw = "\n".join(parts).strip()
+                # Keep indentation: YAML-style contracts need their nesting.
+                # Dedent by the first line's indent so the parser sees a
+                # top-level mapping instead of indented fragments.
+                if parts:
+                    first_indent = len(parts[0]) - len(parts[0].lstrip())
+                    dedented = [p[first_indent:] if len(p) >= first_indent else p.lstrip() for p in parts]
+                    proof_contract_raw = "\n".join(dedented).strip()
+                else:
+                    proof_contract_raw = ""
         elif is_top_level and stripped_key == "invariants":
             cursor = index + 1
             inv_lines = []
@@ -354,7 +363,10 @@ def _parse_skill(
         ordered_tools=_expand_capabilities_to_tools(invariants_data.get("ordered_tools", ())),
         required_binaries=invariants_data.get("required_binaries", ()),
     )
-    parsed_contract = parse_contract(proof_contract_raw, skill=name) if proof_contract_raw else None
+    parsed_contract = None
+    contract_error: Optional[str] = None
+    if proof_contract_raw:
+        parsed_contract, contract_error = parse_contract_with_diagnostic(proof_contract_raw, skill=name)
     if parsed_contract is not None and parsed_contract.is_empty:
         parsed_contract = None
     norm_self = normalize_identifier(name)
@@ -395,6 +407,7 @@ def _parse_skill(
         related_skills=related_skills,
         sub_skills=tuple(sub_skills_map.items()),
         proof_contract=parsed_contract,
+        proof_contract_error=contract_error,
     )
 
 
@@ -1029,6 +1042,10 @@ def scan_catalog(
                     source_path=skill_path,
                 )
                 found.append(parsed)
+                if parsed.proof_contract_error:
+                    diagnostics.append(
+                        Diagnostic("contract_parse_failed", parsed.root_id, parsed.relative_path, parsed.proof_contract_error)
+                    )
                 if find_stub_markers(raw.decode("utf-8", errors="replace")):
                     diagnostics.append(Diagnostic("stub_corrupted", root_id, relative_path, parsed.name))
                 if cache is not None:
